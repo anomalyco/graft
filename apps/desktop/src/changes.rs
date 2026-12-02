@@ -5,12 +5,12 @@
 use std::borrow::Cow;
 
 use git_core::{
-    AutocompleteItem, CoAuthor, FileStatusKind, LineSelection, RepoHost, UndoCommitInfo, github,
-    persist,
+    AutocompleteItem, CoAuthor, FileChange, FileStatusKind, LineSelection, RepoHost,
+    UndoCommitInfo, github, persist,
 };
 use rune::{
-    Color, Cursor, El, GrowthSpec, Icon, PointerPress, ScrollSpec, Transition, Tx, col, el, icon,
-    row, spacer, text,
+    Color, Cursor, El, GrowthSpec, Icon, Key, KeyEvent, Mods, PointerPress, ScrollSpec, Transition,
+    Tx, col, el, icon, row, spacer, text,
 };
 
 use crate::icons;
@@ -44,10 +44,15 @@ pub fn sidebar(s: &AppState, t: &GitTheme) -> El {
         root = root.child(stash_bar(s, t));
     }
 
+    let hidden = hidden_included_count(s);
+    if hidden > 0 {
+        root = root.child(hidden_changes_notice(t, hidden));
+    }
+
     root = root.child(commit_box(s, t));
 
     if let Some(info) = &s.undo_commit {
-        root = root.child(undo_commit_banner(info, t));
+        root = root.child(undo_commit_banner(s, info, t));
     }
 
     root.child(theme::sidebar_divider(t))
@@ -72,6 +77,14 @@ pub fn no_changes_view(s: &AppState, t: &GitTheme) -> El {
     let mut suggestions: Vec<Suggestion> = Vec::new();
     let ahead = s.status.ahead_behind.ahead;
     let branch = s.current_branch_name().to_string();
+    let mac = cfg!(target_os = "macos");
+    let file_manager = if mac {
+        "Finder"
+    } else if cfg!(target_os = "windows") {
+        "Explorer"
+    } else {
+        "File Manager"
+    };
 
     if ahead > 0 {
         suggestions.push(Suggestion {
@@ -83,7 +96,7 @@ pub fn no_changes_view(s: &AppState, t: &GitTheme) -> El {
                 if ahead == 1 { "" } else { "s" }
             )),
             menu: "Always available in the toolbar for local commits or",
-            shortcut: Some("⌘P"),
+            shortcut: Some(if mac { "⌘P" } else { "Ctrl+P" }),
             button: "Push origin".into(),
             primary: true,
             action: Box::new(|s: &mut AppState| {
@@ -151,7 +164,7 @@ pub fn no_changes_view(s: &AppState, t: &GitTheme) -> El {
         title: "Open the repository in your external editor".into(),
         description: Some("Select your editor in Preferences.".into()),
         menu: "Repository menu or",
-        shortcut: Some("⇧⌘A"),
+        shortcut: Some(if mac { "⇧⌘A" } else { "Ctrl+Shift+A" }),
         button: editor
             .map(|name| format!("Open in {name}"))
             .unwrap_or_else(|| "Open in Editor".into()),
@@ -186,11 +199,11 @@ pub fn no_changes_view(s: &AppState, t: &GitTheme) -> El {
     suggestions.push(Suggestion {
         key: "suggested-reveal",
         glyph: &icons::FOLDER,
-        title: "View the files of your repository in Finder".into(),
+        title: format!("View the files of your repository in {file_manager}"),
         description: None,
         menu: "Repository menu",
         shortcut: None,
-        button: "Show in Finder".into(),
+        button: format!("Show in {file_manager}"),
         primary: false,
         action: Box::new(|s: &mut AppState| {
             if let Some(path) = s.active_repo_path()
@@ -211,7 +224,7 @@ pub fn no_changes_view(s: &AppState, t: &GitTheme) -> El {
             title: "Open the repository page on GitHub in your browser".into(),
             description: None,
             menu: "Repository menu or",
-            shortcut: Some("⇧⌘G"),
+            shortcut: Some(if mac { "⇧⌘G" } else { "Ctrl+Shift+G" }),
             button: "View on GitHub".into(),
             primary: false,
             action: Box::new(|s: &mut AppState| {
@@ -369,11 +382,13 @@ fn suggestion_row(t: &GitTheme, item: Suggestion, divider: bool) -> El {
 
 fn changed_files_header(s: &AppState, t: &GitTheme) -> El {
     let total = s.status.files.len();
-    let selected = s.selected_file_count();
-    let all_selected = total > 0 && s.status.files.iter().all(|f| f.selection.is_all());
-    let mixed = !all_selected && selected > 0;
-    let label = if selected > 0 && selected < total {
-        format!("{selected}/{total} changed files")
+    let indices = filtered_file_indices(s);
+    let files: Vec<&FileChange> = indices.iter().map(|&i| &s.status.files[i]).collect();
+    let visible = files.len();
+    let all_selected = visible > 0 && files.iter().all(|file| file.selection.is_all());
+    let mixed = !all_selected && files.iter().any(|file| !file.selection.is_none());
+    let label = if visible < total {
+        format!("{visible} of {total} changed files")
     } else {
         format!("{total} changed file{}", if total == 1 { "" } else { "s" })
     };
@@ -401,14 +416,7 @@ fn changed_files_header(s: &AppState, t: &GitTheme) -> El {
             "changes-select-all",
             all_selected,
             mixed,
-            |s: &mut AppState, _tx: &mut Tx| {
-                let action = if s.status.files.iter().any(|f| !f.selection.is_all()) {
-                    ContextMenuAction::IncludeAllFiles
-                } else {
-                    ContextMenuAction::ExcludeAllFiles
-                };
-                s.execute_context_action(action);
-            },
+            |s: &mut AppState, _tx: &mut Tx| include_filtered_files(s),
         ))
         .child(
             text(label)
@@ -464,6 +472,7 @@ fn filter_bar(s: &AppState, t: &GitTheme) -> El {
             "Filter changed files",
             |s: &mut AppState| &mut s.changes_filter,
             clear,
+            None::<fn(&mut AppState)>,
         ))
 }
 
@@ -506,6 +515,32 @@ fn filtered_file_indices(s: &AppState) -> Vec<usize> {
         .filter(|(_, file)| query.is_empty() || file.path.to_lowercase().contains(&query))
         .map(|(index, _)| index)
         .collect()
+}
+
+/// The header checkbox selects the rows the filter shows; the rest keep their inclusion.
+fn include_filtered_files(s: &mut AppState) {
+    let indices = filtered_file_indices(s);
+    let include = indices
+        .iter()
+        .any(|&i| !s.status.files[i].selection.is_all());
+    for &i in &indices {
+        s.status.files[i].selection = if include {
+            LineSelection::All
+        } else {
+            LineSelection::None
+        };
+    }
+}
+
+/// Included files the active filter hides: they are still committed.
+fn hidden_included_count(s: &AppState) -> usize {
+    let indices = filtered_file_indices(s);
+    s.status
+        .files
+        .iter()
+        .enumerate()
+        .filter(|(index, file)| !file.selection.is_none() && !indices.contains(index))
+        .count()
 }
 
 /// A file row's include checkbox; on the accent-filled active row it turns to a white outline
@@ -553,6 +588,7 @@ fn change_row(s: &AppState, t: &GitTheme, index: usize) -> El {
     let menu_path = file.path.clone();
     let check_path = file.path.clone();
     let active = !s.viewing_stash && s.active_change_path.as_deref() == Some(file.path.as_str());
+    let selected = !s.viewing_stash && s.selected_change_paths.contains(file.path.as_str());
     let checked = file.selection.is_all();
     let mixed = !checked && !file.selection.is_none();
 
@@ -574,7 +610,10 @@ fn change_row(s: &AppState, t: &GitTheme, index: usize) -> El {
         .gap(8.0)
         .center_y()
         .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut AppState| s.select_change_file(select_path.clone()))
+        .on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
+            let mods = tx.mods();
+            press_change_row(s, select_path.clone(), mods);
+        })
         .on_secondary_press(move |s: &mut AppState, press: PointerPress, _tx: &mut Tx| {
             s.select_change_file(menu_path.clone());
             let items = file_menu(s, &menu_path);
@@ -587,6 +626,11 @@ fn change_row(s: &AppState, t: &GitTheme, index: usize) -> El {
 
     if active {
         row_el = row_el.fill(t.box_selected_active_bg);
+    } else if selected {
+        row_el = row_el
+            .fill(t.box_selected_bg)
+            .hover_fill(t.box_selected_bg)
+            .hover_motion(HOVER_IN, HOVER_OUT);
     } else {
         row_el = row_el
             .hover_fill(t.box_hover_bg)
@@ -609,6 +653,50 @@ fn change_row(s: &AppState, t: &GitTheme, index: usize) -> El {
         ))
         .child(label)
         .child(icon(t.status_icon(file.status), 16.0).color(status_color))
+}
+
+/// A changed-file press: Shift extends the selection from the active file through the filtered
+/// rows, Cmd toggles one path (never emptying the selection), a plain press selects it alone.
+fn press_change_row(s: &mut AppState, path: String, mods: Mods) {
+    s.viewing_stash = false;
+    if mods.shift
+        && let Some(clicked) = s.status.files.iter().position(|file| file.path == path)
+    {
+        let anchor = s
+            .active_change_path
+            .as_deref()
+            .and_then(|active| s.status.files.iter().position(|file| file.path == active))
+            .unwrap_or(clicked);
+        let (lo, hi) = if anchor <= clicked {
+            (anchor, clicked)
+        } else {
+            (clicked, anchor)
+        };
+        s.selected_change_paths = filtered_file_indices(s)
+            .into_iter()
+            .filter(|index| (lo..=hi).contains(index))
+            .map(|index| s.status.files[index].path.clone())
+            .collect();
+        s.active_change_path = Some(path);
+    } else if mods.cmd || mods.ctrl {
+        if s.selected_change_paths.contains(&path) {
+            if s.selected_change_paths.len() > 1 {
+                s.selected_change_paths.remove(&path);
+            }
+        } else {
+            s.selected_change_paths.insert(path.clone());
+        }
+        s.active_change_path = Some(path);
+    } else {
+        s.select_change_file(path);
+        return;
+    }
+    // One file left shows its diff; several show the multi-file summary.
+    if s.selected_change_paths.len() == 1
+        && let Some(only) = s.selected_change_paths.first().cloned()
+    {
+        s.select_change_file(only);
+    }
 }
 
 fn toggle_file_selection(s: &mut AppState, path: &str) {
@@ -704,6 +792,40 @@ fn bar_toggle(
         .on_press(on_press)
         .child(icon(glyph, 14.0).color(ink))
         .child(text(label.to_string()).font(FONT_SM_MEDIUM).color(ink))
+}
+
+/// Commit from the composer once it is ready (Enter in the Summary, Cmd/Ctrl+Enter anywhere).
+fn submit_commit(s: &mut AppState) {
+    if s.can_commit() {
+        s.trigger_commit();
+    }
+}
+
+/// Flip Amend, first filling an empty composer from the commit it will amend.
+fn toggle_amend(s: &mut AppState) {
+    s.amend_mode = !s.amend_mode;
+    if s.amend_mode
+        && s.commit_summary.text.trim().is_empty()
+        && let Some(last) = s.commits.first().cloned()
+    {
+        s.commit_summary.replace_text(last.summary);
+        s.commit_description.replace_text(last.body);
+    }
+}
+
+/// Amber bar above the composer: files included for the commit but hidden by the filter.
+fn hidden_changes_notice(t: &GitTheme, hidden: usize) -> El {
+    let label = format!("Hidden changes will be committed ({hidden} hidden)");
+    row()
+        .key("hidden-changes-notice")
+        .w_full()
+        .h(24.0)
+        .px(SPACING)
+        .gap(6.0)
+        .center_y()
+        .fill(t.warning_bg)
+        .child(icon(&icons::ALERT, 12.0).color(t.warning))
+        .child(text(label).font(FONT_SM_SEMIBOLD).color(t.text).truncate())
 }
 
 fn commit_box(s: &AppState, t: &GitTheme) -> El {
@@ -829,6 +951,7 @@ fn commit_box(s: &AppState, t: &GitTheme) -> El {
                     "Summary (required)",
                     |s: &mut AppState| &mut s.commit_summary,
                     counter,
+                    Some(submit_commit),
                 )
                 .grow(1.0)
                 .min_w(0.0),
@@ -860,17 +983,27 @@ fn commit_box(s: &AppState, t: &GitTheme) -> El {
             &icons::HISTORY,
             "Amend",
             s.amend_mode,
-            |s: &mut AppState| s.amend_mode = !s.amend_mode,
+            toggle_amend,
         ));
-    composer = composer.child(theme::textarea_with_footer(
-        t,
-        "commit-description",
-        &s.commit_description,
-        "Description",
-        64.0,
-        |s: &mut AppState| &mut s.commit_description,
-        Some(action_bar),
-    ));
+    composer = composer.child(
+        theme::textarea_with_footer(
+            t,
+            "commit-description",
+            &s.commit_description,
+            "Description",
+            64.0,
+            |s: &mut AppState| &mut s.commit_description,
+            Some(action_bar),
+        )
+        // Cmd/Ctrl+Enter in the description commits instead of breaking the line.
+        .on_key_preview(|s: &mut AppState, key: &KeyEvent, _tx: &mut Tx| {
+            if key.key == Key::Enter && key.mods.cmd {
+                submit_commit(s);
+                return true;
+            }
+            false
+        }),
+    );
 
     if s.show_co_authors {
         let mut panel = col()
@@ -989,7 +1122,7 @@ fn co_author_chip(t: &GitTheme, co_author: &CoAuthor) -> El {
         )
 }
 
-fn undo_commit_banner(info: &UndoCommitInfo, t: &GitTheme) -> El {
+fn undo_commit_banner(s: &AppState, info: &UndoCommitInfo, t: &GitTheme) -> El {
     row()
         .key("undo-commit-banner")
         .w_full()
@@ -1034,7 +1167,7 @@ fn undo_commit_banner(info: &UndoCommitInfo, t: &GitTheme) -> El {
             t,
             "undo-commit",
             "Undo",
-            true,
+            !s.undo_in_flight && s.progress.is_none(),
             |s: &mut AppState, _tx: &mut Tx| {
                 s.execute_context_action(ContextMenuAction::UndoCommit);
             },

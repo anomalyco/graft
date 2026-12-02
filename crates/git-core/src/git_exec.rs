@@ -1,6 +1,8 @@
 //! Bounded Git subprocess runner with timeout, progress parsing, and safe environment.
 
 use std::io::{Read, Write};
+#[cfg(windows)]
+use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, ExitStatus, Stdio};
 use std::sync::mpsc;
@@ -14,6 +16,13 @@ pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// How often the wait loops check for child exit and timeout expiry.
 const POLL_INTERVAL: Duration = Duration::from_millis(5);
+
+/// Windows `CREATE_NO_WINDOW` process creation flag: no console window ever flashes.
+#[cfg(windows)]
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Argument substrings that make an argument secret, and must not reach error messages.
+const SENSITIVE_ARG_MARKERS: &[&str] = &["extraheader", "authorization", "credential", "token"];
 
 #[derive(Clone, Debug)]
 pub struct GitOutput {
@@ -216,6 +225,8 @@ pub fn parse_github_remote(url: &str) -> crate::model::RepoHost {
 /// Build a `git` command with the safe environment and UTF-8-preserving quoting.
 fn git_command(args: &[&str], extra_env: &[(&str, &str)]) -> Command {
     let mut cmd = Command::new("git");
+    #[cfg(windows)]
+    cmd.creation_flags(CREATE_NO_WINDOW);
     cmd.arg("-c").arg("core.quotepath=false");
     cmd.args(args);
     cmd.env("GIT_TERMINAL_PROMPT", "0");
@@ -491,15 +502,30 @@ fn split_remote_url(url: &str) -> Option<(&str, &str)> {
     }
 }
 
-/// Display form of a git command for error messages.
+/// Display form of a git command for error messages, with secrets redacted.
 fn command_label(args: &[&str]) -> String {
     if args.is_empty() {
         "git".to_string()
     } else {
+        let args: Vec<&str> = args.iter().map(|arg| redact_arg(arg)).collect();
         format!("git {}", args.join(" "))
     }
 }
 
-fn arg_list(args: &[&str]) -> Vec<String> {
-    args.iter().map(|arg| (*arg).to_string()).collect()
+/// Argument list for error messages, with secrets redacted.
+pub(crate) fn arg_list(args: &[&str]) -> Vec<String> {
+    args.iter().map(|arg| redact_arg(arg).to_string()).collect()
+}
+
+/// Replace an argument carrying an auth token, header, or credential with a placeholder.
+fn redact_arg(arg: &str) -> &str {
+    let lower = arg.to_ascii_lowercase();
+    if SENSITIVE_ARG_MARKERS
+        .iter()
+        .any(|marker| lower.contains(marker))
+    {
+        "<redacted>"
+    } else {
+        arg
+    }
 }

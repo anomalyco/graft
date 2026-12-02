@@ -11,17 +11,19 @@ use std::ops::Range;
 use std::rc::Rc;
 
 use git_core::{
-    DiffLayoutMode, DiffLine, DiffLineKind, FileChange, FileDiffData, FileDiffKind, FileStatusKind,
-    ImageBlob, ImageDiffMode, StashEntry,
+    DiffHunk, DiffLayoutMode, DiffLine, DiffLineKind, FileChange, FileDiffData, FileDiffKind,
+    FileStatusKind, ImageBlob, ImageDiffMode, StashEntry,
 };
 use rune::{
-    Color, Cursor, Drag, El, GrowthSpec, Icon, Phase, Pixels, ScrollSpec, Span, SurfaceFit,
-    Transition, Tx, col, el, icon, row, text,
+    Color, Cursor, Drag, El, GrowthSpec, Icon, Phase, Pixels, PointerPress, ScrollSpec, Span,
+    SurfaceFit, Transition, Tx, col, el, icon, row, text,
 };
 use rune_kit::syntax::SyntaxTheme;
 
 use crate::icons;
-use crate::state::{AppState, BgCommand, ContextMenuAction, DragState};
+use crate::state::{
+    AppState, BgCommand, ContextMenuAction, ContextMenuItem, ContextMenuState, Dialog, DragState,
+};
 use crate::theme::{
     self, DIFF_LINE_HEIGHT, FILE_ROW_HEIGHT, FONT_DIFF, FONT_DIFF_NUM, FONT_MD, FONT_SM,
     FONT_SM_NUM, FONT_SM_SEMIBOLD, FONT_UI, FONT_UI_MEDIUM, FONT_UI_SEMIBOLD, FONT_XS, GitTheme,
@@ -37,8 +39,10 @@ const SIGN_W: f32 = 18.0;
 const CODE_PAD_R: f32 = 32.0;
 const EXPAND_CONTEXT_LINES: u32 = 20;
 const WHOLE_FILE_CONTEXT_LINES: u32 = 100_000;
-const DIFF_OPTIONS_W: f32 = 260.0;
+const DIFF_OPTIONS_W: f32 = 276.0;
 const IMAGE_STAGE_HEIGHT: f32 = 360.0;
+/// Flattened diffs kept across repaints, enough for the Changes and History panes.
+const FLATTEN_CACHE_CAPACITY: usize = 8;
 
 /// Render the Changes-tab right pane (either Stash diff, Multi-file selection, or active file diff).
 pub fn changes_diff_pane(s: &AppState, t: &GitTheme) -> El {
@@ -161,6 +165,7 @@ fn reload_diff(s: &mut AppState, source: DiffSource, force_large: bool) {
                 return;
             };
             let hide_whitespace = s.store.prefs.hide_whitespace_changes;
+            let force_large = force_large || s.force_large_paths.contains(&path);
             s.send_bg(BgCommand::LoadWorkingDiff {
                 repo_path,
                 file,
@@ -185,6 +190,7 @@ fn reload_diff(s: &mut AppState, source: DiffSource, force_large: bool) {
                 return;
             };
             let hide_whitespace = s.store.prefs.hide_whitespace_history;
+            let force_large = force_large || s.force_large_paths.contains(&path);
             s.send_bg(BgCommand::LoadCommitFileDiff {
                 repo_path,
                 commit_shas,
@@ -356,6 +362,13 @@ fn diff_options_popover(s: &AppState, t: &GitTheme, source: DiffSource) -> El {
                 reload_diff(s, source, false);
             },
         ));
+    if source == DiffSource::Changes && hide_whitespace {
+        body = body.child(
+            text("Line selection disabled while hiding whitespace")
+                .font(FONT_SM)
+                .color(t.text_secondary),
+        );
+    }
     if source == DiffSource::Changes {
         body = body.child(option_checkbox(
             t,
@@ -476,7 +489,7 @@ fn diff_body(
         }
         FileDiffKind::Binary { old_size, new_size } => binary_card(t, *old_size, *new_size),
         FileDiffKind::Submodule(submodule) => submodule_card(t, submodule),
-        FileDiffKind::LargeText { byte_len } => large_text_card(t, *byte_len, source),
+        FileDiffKind::LargeText { byte_len } => large_text_card(t, &diff.path, *byte_len, source),
     }
 }
 
@@ -528,15 +541,19 @@ fn submodule_card(t: &GitTheme, submodule: &git_core::SubmoduleDiff) -> El {
     card
 }
 
-fn large_text_card(t: &GitTheme, byte_len: u64, source: DiffSource) -> El {
+fn large_text_card(t: &GitTheme, path: &str, byte_len: u64, source: DiffSource) -> El {
     let mut card = notice_card(t, &icons::FILE, "Large file", Some(format_bytes(byte_len)));
     if source != DiffSource::Stash {
+        let path = path.to_string();
         card = card.child(theme::secondary_button(
             t,
             "diff-show-large",
             "Show Diff",
             true,
-            move |s: &mut AppState, _tx: &mut Tx| reload_diff(s, source, true),
+            move |s: &mut AppState, _tx: &mut Tx| {
+                s.force_large_paths.insert(path.clone());
+                reload_diff(s, source, true);
+            },
         ));
     }
     card
@@ -609,7 +626,7 @@ fn stash_diff_pane(s: &AppState, t: &GitTheme) -> El {
         .w_full()
         .h_full()
         .fill(t.diff_bg)
-        .child(stash_header(t, stash))
+        .child(stash_header(s, t, stash))
         .child(
             row()
                 .w_full()
@@ -625,8 +642,10 @@ fn stash_diff_pane(s: &AppState, t: &GitTheme) -> El {
         )
 }
 
-fn stash_header(t: &GitTheme, stash: &StashEntry) -> El {
+fn stash_header(s: &AppState, t: &GitTheme, stash: &StashEntry) -> El {
     let index = stash.index;
+    let branch = stash.branch_name.clone();
+    let enabled = !s.stash_in_flight;
     row()
         .key("stash-header")
         .w_full()
@@ -658,9 +677,18 @@ fn stash_header(t: &GitTheme, stash: &StashEntry) -> El {
             t,
             "stash-discard",
             "Discard",
-            true,
+            enabled,
             move |s: &mut AppState, _tx: &mut Tx| {
-                if let Some(repo_path) = s.active_repo_path() {
+                if s.stash_in_flight {
+                    return;
+                }
+                if s.store.prefs.confirm_stash_overwrite {
+                    s.dialog = Dialog::ConfirmDiscardStash {
+                        index,
+                        branch: branch.clone(),
+                    };
+                } else if let Some(repo_path) = s.active_repo_path() {
+                    s.stash_in_flight = true;
                     s.send_bg(BgCommand::DropStash { repo_path, index });
                 }
             },
@@ -669,9 +697,13 @@ fn stash_header(t: &GitTheme, stash: &StashEntry) -> El {
             t,
             "stash-restore",
             "Restore",
-            true,
+            enabled,
             move |s: &mut AppState, _tx: &mut Tx| {
+                if s.stash_in_flight {
+                    return;
+                }
                 if let Some(repo_path) = s.active_repo_path() {
+                    s.stash_in_flight = true;
                     s.send_bg(BgCommand::RestoreStash {
                         repo_path,
                         index,
@@ -812,6 +844,87 @@ fn flatten_rows(diff: &FileDiffData, mode: DiffLayoutMode) -> Vec<FlatDiffRow> {
         }
     }
     rows
+}
+
+/// The flattened rows of one diff layout, with the row key of each precomputed: a repaint for
+/// a keystroke elsewhere (the commit summary, say) reuses them instead of flattening the diff
+/// and naming every row again.
+struct FlattenedDiff {
+    path: String,
+    revision: u64,
+    mode: DiffLayoutMode,
+    interactive: bool,
+    stamp: DiffStamp,
+    rows: Rc<Vec<FlatDiffRow>>,
+    keys: Rc<Vec<String>>,
+}
+
+/// The allocations a text diff was parsed into. A reload builds a fresh patch and hunks even
+/// when `diff_revision` has not moved, so their addresses tell two diffs of one path apart
+/// without hashing every line on each repaint.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct DiffStamp {
+    patch: (usize, usize),
+    hunks: (usize, usize),
+}
+
+impl DiffStamp {
+    fn of(diff: &FileDiffData) -> Self {
+        let hunks: &[DiffHunk] = match &diff.kind {
+            FileDiffKind::Text { hunks, .. } => hunks,
+            _ => &[],
+        };
+        Self {
+            patch: (diff.raw_patch.as_ptr() as usize, diff.raw_patch.len()),
+            hunks: (hunks.as_ptr() as usize, hunks.len()),
+        }
+    }
+}
+
+thread_local! {
+    static FLATTENED_DIFFS: RefCell<Vec<Rc<FlattenedDiff>>> = const { RefCell::new(Vec::new()) };
+}
+
+fn flattened_diff(
+    diff: &FileDiffData,
+    revision: u64,
+    mode: DiffLayoutMode,
+    interactive: bool,
+) -> Rc<FlattenedDiff> {
+    let stamp = DiffStamp::of(diff);
+    let cached = FLATTENED_DIFFS.with_borrow(|cache| {
+        cache
+            .iter()
+            .find(|flat| {
+                flat.path == diff.path
+                    && flat.revision == revision
+                    && flat.mode == mode
+                    && flat.interactive == interactive
+                    && flat.stamp == stamp
+            })
+            .cloned()
+    });
+    if let Some(flat) = cached {
+        return flat;
+    }
+    let rows = flatten_rows(diff, mode);
+    let keys = rows.iter().map(FlatDiffRow::key).collect();
+    let flat = Rc::new(FlattenedDiff {
+        path: diff.path.clone(),
+        revision,
+        mode,
+        interactive,
+        stamp,
+        rows: Rc::new(rows),
+        keys: Rc::new(keys),
+    });
+    FLATTENED_DIFFS.with_borrow_mut(|cache| {
+        if cache.len() >= FLATTEN_CACHE_CAPACITY {
+            cache.remove(0);
+        }
+        cache.push(Rc::clone(&flat));
+    });
+    flat
 }
 
 fn push_split_rows(rows: &mut Vec<FlatDiffRow>, lines: &[DiffLine]) {
@@ -981,15 +1094,24 @@ fn text_diff_body(
     source: DiffSource,
 ) -> El {
     let mode = s.store.prefs.diff_mode;
-    let rows = Rc::new(flatten_rows(diff, mode));
-    let count = rows.len();
-    let selection = interactive.then(|| build_selection(diff, mode, &rows));
+    // Hiding whitespace disables partial staging, as GitHub Desktop does.
+    let selectable = interactive && !s.store.prefs.hide_whitespace_changes;
+    let flat = flattened_diff(diff, s.diff_revision, mode, interactive);
+    let count = flat.rows.len();
+    let selection = selectable.then(|| build_selection(diff, mode, &flat.rows));
     let language = rune_kit::syntax::lang_for_path(&diff.path);
     let syntax = t.syntax();
-    let metrics = DiffMetrics::new(diff, mode, interactive);
+    let metrics = DiffMetrics::new(diff, mode, selectable);
     let theme = *t;
-    let key_rows = Rc::clone(&rows);
-    let build_rows = Rc::clone(&rows);
+    let version = (
+        diff.path.as_str(),
+        s.diff_revision,
+        mode == DiffLayoutMode::Split,
+        interactive,
+        flat.stamp,
+    );
+    let key_diff = Rc::clone(&flat);
+    let build_diff = Rc::clone(&flat);
 
     // One viewport scrolls both ways: rows stay a fixed 20px (so drag-selection maps straight
     // to rows) and long lines scroll sideways under the pinned gutter instead of wrapping.
@@ -1009,10 +1131,11 @@ fn text_diff_body(
                     .w_full()
                     .min_w(metrics.content_w())
                     .growth(GrowthSpec::default())
+                    .virtual_rows_version(version)
                     .virtual_rows(
                         count,
                         DIFF_LINE_HEIGHT,
-                        move |_s: &AppState, index: usize| Cow::Owned(key_rows[index].key()),
+                        move |_s: &AppState, index: usize| Cow::Owned(key_diff.keys[index].clone()),
                         move |s: &AppState, index: usize| {
                             let cx = RowCx {
                                 t: &theme,
@@ -1022,7 +1145,7 @@ fn text_diff_body(
                                 language,
                                 syntax,
                             };
-                            render_diff_row(s, cx, &build_rows[index], index)
+                            render_diff_row(s, cx, &build_diff.rows[index], index)
                         },
                     ),
             ),
@@ -1115,7 +1238,7 @@ fn hunk_row(s: &AppState, cx: RowCx, hunk: usize, header: &str, can_expand: bool
             .hover_fill(t.hover_overlay)
             .on_press(move |s: &mut AppState| {
                 s.diff_context_lines = s.diff_context_lines.saturating_add(EXPAND_CONTEXT_LINES);
-                reload_diff(s, source, false);
+                reload_diff(s, source, true);
             });
     } else {
         expand = expand.opacity(0.4);
@@ -1140,13 +1263,17 @@ fn hunk_row(s: &AppState, cx: RowCx, hunk: usize, header: &str, can_expand: bool
             .cursor(Cursor::Pointer)
             .on_press(move |s: &mut AppState| toggle_hunk(s, &toggle, hunk));
     }
-    row()
+    let mut row_el = row()
         .w_full()
         .min_w(cx.m.content_w())
         .h(DIFF_LINE_HEIGHT)
         .fill(t.diff_hunk_bg)
         .child(strip)
-        .child(label)
+        .child(label);
+    if cx.selection.is_some() {
+        row_el = row_el.on_secondary_press(open_line_menu);
+    }
+    row_el
 }
 
 /// The hunk's tri-state toggle, centred in the selection column.
@@ -1186,14 +1313,18 @@ fn unified_row(s: &AppState, cx: RowCx, index: usize, line: &DiffRow) -> El {
     strip = strip
         .child(number_cell(t, line.old_line, line.kind))
         .child(number_cell(t, line.new_line, line.kind));
-    row()
+    let mut row_el = row()
         .w_full()
         .min_w(cx.m.min_w)
         .h(DIFF_LINE_HEIGHT)
         .fill(line_bg(t, line.kind))
         .child(strip)
         .child(sign_cell(t, line.kind))
-        .child(code_cell(cx, &line.text, &line.words, line.kind))
+        .child(code_cell(cx, &line.text, &line.words, line.kind));
+    if cx.selection.is_some() {
+        row_el = row_el.on_secondary_press(open_line_menu);
+    }
+    row_el
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1209,7 +1340,7 @@ fn split_row(
     old: Option<&DiffRow>,
     new: Option<&DiffRow>,
 ) -> El {
-    row()
+    let mut row_el = row()
         .w_full()
         .min_w(cx.m.content_w())
         .h(DIFF_LINE_HEIGHT)
@@ -1224,7 +1355,11 @@ fn split_row(
                 .w_frac(0.5)
                 .min_w(cx.m.min_w)
                 .h_full(),
-        )
+        );
+    if cx.selection.is_some() {
+        row_el = row_el.on_secondary_press(open_line_menu);
+    }
+    row_el
 }
 
 fn split_half(
@@ -1381,6 +1516,21 @@ fn toggle_hunk(s: &mut AppState, selection: &DiffSelection, hunk: usize) {
     {
         file.selection.set_range(&indices, select, &selection.all);
     }
+}
+
+/// Right-clicking a diff row offers to discard the changed lines left out of the commit.
+fn open_line_menu(s: &mut AppState, press: PointerPress, _tx: &mut Tx) {
+    s.context_menu = Some(ContextMenuState {
+        x: press.x,
+        y: press.y,
+        items: vec![ContextMenuItem::Action {
+            label: "Discard Selected Lines".to_string(),
+            shortcut: None,
+            danger: true,
+            enabled: true,
+            action: ContextMenuAction::DiscardSelectedLines,
+        }],
+    });
 }
 
 /// The 18px selection column of a changed line: a 3px bar on its left edge (accent when the
@@ -1628,24 +1778,35 @@ fn swipe_stage(
                 tx.instant();
             }
         });
-    if let Some(pixels) = previous {
-        stage = stage.child(
-            el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-                .pixels_fit(pixels, SurfaceFit::Fit),
-        );
-    }
+    // The After image fills the stage; the Before image is stacked over its left part and cut
+    // off at the divider, so dragging the slider wipes between the two at the same scale.
     if let Some(pixels) = current {
         stage = stage.child(
             el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .pixels_fit(pixels, SurfaceFit::Fit),
         );
     }
-    stage.child(
-        el().w_frac(fraction)
-            .h_full()
-            .fill(t.diff_empty_bg)
-            .border_sides([0.0, 1.0, 0.0, 0.0], t.border_contrast),
-    )
+    if fraction > 0.0 {
+        let mut revealed = el().w_frac(fraction).h_full().clip_rounded(0.0);
+        if let Some(pixels) = previous {
+            // The clip is a fraction of the stage; the inverse keeps the image inside it at the
+            // stage's full width, so both sides letterbox their image identically.
+            revealed = revealed.child(
+                el().w_frac(1.0 / fraction).h_full().child(
+                    el().pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                        .pixels_fit(pixels, SurfaceFit::Fit),
+                ),
+            );
+        }
+        stage = stage.child(
+            revealed.child(
+                el().pin(None, Some(0.0), Some(0.0), Some(0.0))
+                    .w(2.0)
+                    .fill(t.border_contrast),
+            ),
+        );
+    }
+    stage
 }
 
 fn onion_stage(

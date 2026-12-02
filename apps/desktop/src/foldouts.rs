@@ -5,6 +5,7 @@
 use std::collections::BTreeMap;
 use std::path::PathBuf;
 
+use git_core::history::format_timestamp;
 use git_core::{AheadBehind, Branch, BranchKind, PullRequest, RepoId, Repository, WorktreeInfo};
 use rune::{Color, Cursor, El, PointerPress, ScrollSpec, Transition, Tx, col, el, icon, row, text};
 
@@ -16,7 +17,7 @@ use crate::state::{
 use crate::theme::{
     self, CONTROL_HEIGHT, FONT_SM, FONT_SM_NUM, FONT_SM_SEMIBOLD, FONT_UI, FONT_UI_MEDIUM,
     FONT_UI_SEMIBOLD, GitTheme, HOVER_IN, HOVER_OUT, RADIUS, SPACING, SPRING_PANEL, SPRING_POPOVER,
-    TAB_BAR_HEIGHT, TOOLBAR_HEIGHT,
+    TAB_BAR_HEIGHT,
 };
 use crate::toolbar;
 
@@ -36,11 +37,15 @@ const WORKTREE_PANEL_MAX_H: f32 = 460.0;
 const BRANCH_PANEL_MAX_H: f32 = 560.0;
 const MENU_WIDTH: f32 = 220.0;
 
-pub fn view(s: &AppState, t: &GitTheme, titlebar_inset: f32) -> Option<El> {
+pub fn view(s: &AppState, t: &GitTheme, _titlebar_inset: f32) -> Option<El> {
     if s.foldout == Foldout::None {
         return None;
     }
-    let (segment_x, segment_w) = toolbar::segment_frame(s, titlebar_inset, s.foldout);
+    // Without a second worktree there is no worktree segment for its foldout to hang from.
+    if s.foldout == Foldout::Worktrees && s.worktrees.len() <= 1 {
+        return None;
+    }
+    let (segment_x, segment_w) = toolbar::segment_frame(s, 0.0, s.foldout);
     // The repository list starts at the window's edge; the others start on the divider
     // left of their segment, so their left hairline continues that divider straight down.
     let (x, panel) = match s.foldout {
@@ -61,10 +66,11 @@ pub fn view(s: &AppState, t: &GitTheme, titlebar_inset: f32) -> Option<El> {
 
     Some(
         el().key("foldout-overlay")
-            .absolute(0.0, TOOLBAR_HEIGHT)
+            .absolute(0.0, theme::top_chrome_height())
             .w_full()
             .h_full()
             .fill(t.foldout_scrim)
+            .modal(true, |s: &mut AppState| s.foldout = Foldout::None)
             .on_press(|s: &mut AppState| s.foldout = Foldout::None)
             .child(panel.absolute(x, 0.0))
             .child(bridge),
@@ -206,7 +212,7 @@ fn repositories(s: &AppState, t: &GitTheme) -> El {
     let add = dropdown_button(t, "repo-foldout-add", "Add", move |s: &mut AppState| {
         s.context_menu = Some(ContextMenuState {
             x: menu_x,
-            y: TOOLBAR_HEIGHT + TOP_BAR_HEIGHT - 6.0,
+            y: theme::top_chrome_height() + TOP_BAR_HEIGHT - 6.0,
             items: add_menu.clone(),
         });
     });
@@ -216,7 +222,8 @@ fn repositories(s: &AppState, t: &GitTheme) -> El {
         &s.repo_filter,
         "Filter",
         |s: &mut AppState| &mut s.repo_filter,
-    );
+    )
+    .autofocus();
 
     panel(
         t,
@@ -352,6 +359,12 @@ fn repo_menu(s: &AppState, id: RepoId) -> Vec<ContextMenuItem> {
             false,
         ),
         menu_action(
+            "Repository Settings…",
+            ContextMenuAction::OpenRepositorySettings(id.clone()),
+            true,
+            false,
+        ),
+        menu_action(
             "New worktree…",
             ContextMenuAction::NewWorktreeForRepo(id.clone()),
             true,
@@ -393,7 +406,8 @@ fn worktrees(s: &AppState, t: &GitTheme) -> El {
         &s.worktree_filter,
         "Filter worktrees",
         |s: &mut AppState| &mut s.worktree_filter,
-    );
+    )
+    .autofocus();
     let new = theme::secondary_button(
         t,
         "worktree-foldout-new",
@@ -403,6 +417,7 @@ fn worktrees(s: &AppState, t: &GitTheme) -> El {
             s.modal_field_1.clear();
             s.modal_field_2.clear();
             s.dialog = Dialog::CreateWorktree {
+                repo_id: None,
                 create_new_branch: true,
             };
         },
@@ -429,7 +444,9 @@ fn worktree_row(s: &AppState, t: &GitTheme, wt: &WorktreeInfo) -> El {
         Some(path) => path == &wt.path,
         None => wt.is_main,
     };
+    let stale = wt.missing || wt.is_prunable;
     let open_path = wt.path.clone();
+    let open_name = wt.name.clone();
     let menu_path = wt.path.clone();
     let menu_name = wt.name.clone();
     let menu_locked = wt.is_locked;
@@ -491,7 +508,17 @@ fn worktree_row(s: &AppState, t: &GitTheme, wt: &WorktreeInfo) -> El {
         })
         .hover_motion(HOVER_IN, HOVER_OUT)
         .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut AppState| s.switch_worktree(open_path.clone()))
+        .on_press(move |s: &mut AppState| {
+            if stale {
+                s.dialog = Dialog::DeleteWorktree {
+                    path: open_path.clone(),
+                    name: open_name.clone(),
+                    force: true,
+                };
+            } else {
+                s.switch_worktree(open_path.clone());
+            }
+        })
         .on_secondary_press(move |s: &mut AppState, press: PointerPress, _tx: &mut Tx| {
             let items = worktree_menu(s, menu_path.clone(), menu_name.clone(), menu_locked);
             s.context_menu = Some(ContextMenuState {
@@ -653,7 +680,8 @@ fn branch_list(s: &AppState, t: &GitTheme) -> El {
         &s.branch_filter,
         "Filter",
         |s: &mut AppState| &mut s.branch_filter,
-    );
+    )
+    .autofocus();
     let new = theme::secondary_button(
         t,
         "branch-foldout-new",
@@ -704,7 +732,8 @@ fn pull_request_list(s: &AppState, t: &GitTheme) -> El {
         &s.branch_filter,
         "Filter pull requests",
         |s: &mut AppState| &mut s.branch_filter,
-    );
+    )
+    .autofocus();
     let k = theme::kit(t.dark);
     let refresh = k.elevate(
         row()
@@ -805,7 +834,12 @@ fn tab_item(
         .hover_fill(t.hover_overlay)
         .hover_motion(HOVER_IN, HOVER_OUT)
         .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut AppState| s.branch_foldout_tab = target)
+        .on_press(move |s: &mut AppState| {
+            if target == BranchFoldoutTab::PullRequests && s.pull_requests.is_empty() {
+                s.request_github_metadata();
+            }
+            s.branch_foldout_tab = target;
+        })
         .child(row().grow(1.0).w_full().center().child(inner))
         .child(bar)
 }
@@ -857,9 +891,12 @@ fn branch_row(s: &AppState, t: &GitTheme, branch: &Branch) -> El {
         r = r.child(counts);
     }
     r = r.child(
-        text(relative_time(s.clock_secs, branch.tip_timestamp))
-            .font(FONT_SM_NUM)
-            .color(t.text_muted),
+        text(format_timestamp(
+            branch.tip_timestamp,
+            s.store.prefs.prefer_absolute_dates,
+        ))
+        .font(FONT_SM_NUM)
+        .color(t.text_muted),
     );
     if !head {
         r = r.cursor(Cursor::Pointer).on_press(move |s: &mut AppState| {
@@ -944,12 +981,10 @@ fn branch_footer(s: &AppState, t: &GitTheme) -> El {
 }
 
 fn pull_request_row(s: &AppState, t: &GitTheme, pr: &PullRequest) -> El {
+    let number = pr.number;
     let head_ref = pr.head_ref.clone();
-    // A PR from a fork has no local branch, so switching checks out the remote ref.
-    let is_remote = !s
-        .branches
-        .iter()
-        .any(|branch| branch.kind == BranchKind::Local && branch.name == pr.head_ref);
+    let head_sha = pr.head_sha.clone();
+    let head_repo_clone_url = pr.head_repo_clone_url.clone();
     let current = s.status.current_branch.as_deref() == Some(pr.head_ref.as_str());
 
     let mut title = row()
@@ -996,7 +1031,12 @@ fn pull_request_row(s: &AppState, t: &GitTheme, pr: &PullRequest) -> El {
         .hover_motion(HOVER_IN, HOVER_OUT)
         .cursor(Cursor::Pointer)
         .on_press(move |s: &mut AppState| {
-            s.execute_context_action(ContextMenuAction::SwitchBranch(head_ref.clone(), is_remote))
+            s.execute_context_action(ContextMenuAction::CheckoutPullRequest {
+                number,
+                head_ref: head_ref.clone(),
+                head_sha: head_sha.clone(),
+                head_repo_clone_url: head_repo_clone_url.clone(),
+            })
         })
         .child(title)
         .child(
@@ -1071,18 +1111,5 @@ fn menu_action(
         danger,
         enabled,
         action,
-    }
-}
-
-fn relative_time(now: f64, timestamp: i64) -> String {
-    let secs = (now - timestamp as f64).max(0.0) as i64;
-    match secs {
-        0..=59 => "just now".to_string(),
-        60..=3_599 => format!("{}m ago", secs / 60),
-        3_600..=86_399 => format!("{}h ago", secs / 3_600),
-        86_400..=604_799 => format!("{}d ago", secs / 86_400),
-        604_800..=2_591_999 => format!("{}w ago", secs / 604_800),
-        2_592_000..=31_535_999 => format!("{}mo ago", secs / 2_592_000),
-        _ => format!("{}y ago", secs / 31_536_000),
     }
 }

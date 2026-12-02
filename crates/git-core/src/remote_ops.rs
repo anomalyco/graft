@@ -70,21 +70,32 @@ pub fn clone_repository(
         ))
     })?;
 
-    let mut args: Vec<String> = Vec::new();
-    // A one-shot `-c` override authenticates this clone only; nothing is written to .git/config.
-    if let Some(token) = token.filter(|_| url.starts_with("https://")) {
-        args.push("-c".to_string());
-        args.push(format!("http.extraHeader={}", basic_auth_header(token)));
+    // Authentication rides in the environment, never on argv, so the token cannot leak into
+    // process listings or git error messages. Nothing is written to .git/config.
+    let header = token
+        .filter(|_| url.starts_with("https://"))
+        .map(basic_auth_header);
+    let mut env: Vec<(&str, &str)> = Vec::new();
+    if let Some(header) = header.as_deref() {
+        env.push(("GIT_CONFIG_COUNT", "1"));
+        env.push(("GIT_CONFIG_KEY_0", "http.extraHeader"));
+        env.push(("GIT_CONFIG_VALUE_0", header));
     }
-    args.extend(["clone", "--progress", url, destination_arg].map(str::to_string));
 
-    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
-    git_exec::run_git_with_progress(None, &arg_refs, &[], NETWORK_TIMEOUT, on_progress)?;
+    let args = ["clone", "--progress", url, destination_arg];
+    git_exec::run_git_with_progress(None, &args, &env, NETWORK_TIMEOUT, on_progress)?;
     inspect_local_repository(destination)
 }
 
 /// Initialize a brand new local repository with optional README, .gitignore, and LICENSE.
 pub fn init_repository(opts: &InitRepoOptions) -> Result<Repository> {
+    if opts.path.join(".git").exists() {
+        return Err(GitError::InvalidInput(format!(
+            "a git repository already exists at {}",
+            opts.path.display()
+        )));
+    }
+
     std::fs::create_dir_all(&opts.path)?;
     git_exec::run_git(
         &opts.path,
@@ -94,16 +105,20 @@ pub fn init_repository(opts: &InitRepoOptions) -> Result<Repository> {
 
     let mut generated: Vec<&str> = Vec::new();
 
-    if opts.init_readme {
+    if opts.init_readme && !opts.path.join("README.md").exists() {
         let readme = format!("# {}\n\n{}\n", opts.name, opts.description);
         std::fs::write(opts.path.join("README.md"), readme)?;
         generated.push("README.md");
     }
-    if let Some(content) = gitignore_template_content(opts.gitignore_template.as_deref()) {
+    if let Some(content) = gitignore_template_content(opts.gitignore_template.as_deref())
+        && !opts.path.join(".gitignore").exists()
+    {
         std::fs::write(opts.path.join(".gitignore"), content)?;
         generated.push(".gitignore");
     }
-    if let Some(content) = license_template_content(opts.license_template.as_deref()) {
+    if let Some(content) = license_template_content(opts.license_template.as_deref())
+        && !opts.path.join("LICENSE").exists()
+    {
         std::fs::write(opts.path.join("LICENSE"), content)?;
         generated.push("LICENSE");
     }

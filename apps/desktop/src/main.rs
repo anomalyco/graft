@@ -13,8 +13,8 @@ mod worker;
 
 use git_core::*;
 use rune::{
-    AppSpec, Cursor, Cx, Drag, El, Key, KeyEvent, Phase, Transition, Tx, Waker, col, el, row,
-    text,
+    App, AppSpec, Cursor, Cx, Drag, El, Key, KeyEvent, MenuItem, Phase, Shortcut, Transition, Tx,
+    Waker, col, el, row, text,
 };
 
 use crate::state::{
@@ -22,8 +22,8 @@ use crate::state::{
     SidebarTab,
 };
 use crate::theme::{
-    FONT_SM_SEMIBOLD, FONT_UI_SEMIBOLD, HOVER_IN, HOVER_OUT, SIDEBAR_MAX_W, SIDEBAR_MIN_W,
-    SPRING_TAB, TAB_BAR_HEIGHT,
+    FONT_SM_MEDIUM, FONT_SM_SEMIBOLD, FONT_UI_SEMIBOLD, HOVER_IN, HOVER_OUT, SIDEBAR_MAX_W,
+    SIDEBAR_MIN_W, SPRING_TAB, TAB_BAR_HEIGHT,
 };
 
 type SceneEntry = (&'static str, fn(&mut AppState));
@@ -117,135 +117,381 @@ fn poll(s: &mut AppState, t: f64, tx: &mut Tx) -> bool {
     worker::drain_events(s, t, tx)
 }
 
+/// An app command, reachable from the native menu bar (macOS) and its keyboard shortcut (every
+/// platform). Both go through [`run_command`], so a shortcut and its menu item always agree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AppCommand {
+    About,
+    Preferences,
+    NewRepository,
+    AddLocalRepository,
+    CloneRepository,
+    ShowChanges,
+    ShowHistory,
+    ShowRepositoryList,
+    ShowBranchesList,
+    ShowWorktreesList,
+    FilterChangedFiles,
+    Push,
+    Pull,
+    Fetch,
+    OpenInEditor,
+    OpenInTerminal,
+    ViewOnGitHub,
+    NewWorktree,
+    RepositorySettings,
+    NewBranch,
+    MergeIntoCurrentBranch,
+    StashAllChanges,
+    DiscardAllChanges,
+    KeyboardShortcuts,
+}
+
+/// The command a primary-modifier chord (⌘ on macOS, Ctrl elsewhere) names, as Rune delivers
+/// it: `Key::Command` with the key's lowercase character.
+fn chord_command(c: char, shift: bool) -> Option<AppCommand> {
+    use AppCommand::*;
+    Some(match (c, shift) {
+        (',', false) => Preferences,
+        ('n', false) => NewRepository,
+        ('n', true) => NewBranch,
+        ('o', false) => AddLocalRepository,
+        ('o', true) => CloneRepository,
+        ('1', false) => ShowChanges,
+        ('2', false) => ShowHistory,
+        ('t', false) => ShowRepositoryList,
+        ('b', false) => ShowBranchesList,
+        ('w', true) => ShowWorktreesList,
+        ('f', false) => FilterChangedFiles,
+        ('f', true) => Fetch,
+        ('p', false) => Push,
+        ('p', true) => Pull,
+        ('a', true) => OpenInEditor,
+        ('g', true) => ViewOnGitHub,
+        ('m', true) => MergeIntoCurrentBranch,
+        ('s', true) => StashAllChanges,
+        ('/', false) | ('?', _) => KeyboardShortcuts,
+        _ => return None,
+    })
+}
+
+/// Runs `command` if it applies to the current state; returns whether it did. Like GitHub
+/// Desktop's disabled menu items, nothing runs while a dialog is open.
+fn run_command(s: &mut AppState, command: AppCommand) -> bool {
+    use AppCommand::*;
+    if s.dialog != Dialog::None {
+        return false;
+    }
+    let repo = s.selected_repo();
+    let repo_id = repo.map(|r| r.id.clone());
+    let has_repo = repo_id.is_some();
+    let has_remote = repo.is_some_and(|r| r.remote_url.is_some());
+    let has_github = repo.is_some_and(|r| r.github_owner_repo().is_some());
+    let has_changes = !s.status.files.is_empty();
+    let idle = s.progress.is_none();
+
+    let ran = match command {
+        About => {
+            s.dialog = Dialog::About;
+            true
+        }
+        Preferences => {
+            s.dialog = Dialog::Preferences { tab: SettingsTab::Accounts };
+            true
+        }
+        NewRepository => {
+            s.execute_context_action(ContextMenuAction::OpenCreateRepoDialog);
+            true
+        }
+        AddLocalRepository => {
+            s.execute_context_action(ContextMenuAction::OpenAddLocalDialog);
+            true
+        }
+        CloneRepository => {
+            s.execute_context_action(ContextMenuAction::OpenCloneDialog);
+            true
+        }
+        ShowChanges if has_repo => {
+            s.set_tab(SidebarTab::Changes);
+            true
+        }
+        ShowHistory if has_repo => {
+            s.set_tab(SidebarTab::History);
+            true
+        }
+        ShowRepositoryList => {
+            s.toggle_foldout(Foldout::Repositories);
+            true
+        }
+        ShowBranchesList if has_repo => {
+            s.toggle_foldout(Foldout::Branches);
+            true
+        }
+        ShowWorktreesList if has_repo && toolbar::shows_worktrees(s) => {
+            s.toggle_foldout(Foldout::Worktrees);
+            true
+        }
+        FilterChangedFiles if has_repo => {
+            if s.active_tab == SidebarTab::Changes {
+                s.show_changes_filter = !s.show_changes_filter;
+                if !s.show_changes_filter {
+                    s.changes_filter.clear();
+                }
+            } else {
+                s.set_tab(SidebarTab::Changes);
+                s.show_changes_filter = true;
+            }
+            true
+        }
+        Push if has_repo && idle => {
+            toolbar::push_or_publish(s);
+            true
+        }
+        Pull if has_remote && idle => {
+            s.execute_context_action(ContextMenuAction::PullOrigin);
+            true
+        }
+        Fetch if has_remote && idle => {
+            s.execute_context_action(ContextMenuAction::FetchOrigin);
+            true
+        }
+        OpenInEditor if has_repo => {
+            if let (Some(path), Some(editor)) = (s.active_repo_path(), s.selected_editor().cloned())
+                && let Err(err) = persist::open_in_editor(&editor, &path)
+            {
+                s.push_toast(format!("Couldn't open {}: {err}", editor.name), true);
+            }
+            true
+        }
+        OpenInTerminal if has_repo => {
+            if let (Some(path), Some(shell)) = (s.active_repo_path(), s.selected_shell().cloned())
+                && let Err(err) = persist::open_in_shell(&shell, &path)
+            {
+                s.push_toast(format!("Couldn't open {}: {err}", shell.name), true);
+            }
+            true
+        }
+        ViewOnGitHub if has_github => {
+            s.execute_context_action(ContextMenuAction::ViewRepoOnGitHub);
+            true
+        }
+        NewWorktree => match repo_id {
+            Some(id) => {
+                s.execute_context_action(ContextMenuAction::NewWorktreeForRepo(id));
+                true
+            }
+            None => false,
+        },
+        RepositorySettings => match repo_id {
+            Some(id) => {
+                s.execute_context_action(ContextMenuAction::OpenRepositorySettings(id));
+                true
+            }
+            None => false,
+        },
+        NewBranch if has_repo => {
+            s.clear_modal_fields();
+            s.dialog = Dialog::CreateBranch { from_commit: None, use_default_branch: false };
+            true
+        }
+        MergeIntoCurrentBranch if has_repo => {
+            s.merge_preview = None;
+            s.dialog = Dialog::MergeOrRebase {
+                mode: MergeDialogMode::Merge,
+                selected_branch: None,
+            };
+            true
+        }
+        StashAllChanges if has_repo && has_changes && idle && !s.stash_in_flight => {
+            s.execute_context_action(ContextMenuAction::StashAllChanges);
+            true
+        }
+        DiscardAllChanges if has_repo && has_changes => {
+            s.execute_context_action(ContextMenuAction::DiscardAllChanges);
+            true
+        }
+        KeyboardShortcuts => {
+            s.dialog = Dialog::KeyboardShortcuts;
+            true
+        }
+        _ => false,
+    };
+    if ran && s.dialog != Dialog::None {
+        s.foldout = Foldout::None;
+        s.context_menu = None;
+        s.diff_options_open = false;
+    }
+    ran
+}
+
+/// A native menu item for a command in `menu` (`None` is the app menu), with its key
+/// equivalent shown beside it. The window sees the chord first (`keys_first`), so text fields
+/// keep their keys and `on_key` runs the same command; the item runs only when nothing took the
+/// key, or when it's picked.
+fn command_item(
+    title: &str,
+    id: &str,
+    menu: Option<&str>,
+    keys: Option<&str>,
+    action: fn(&mut AppState, &mut Tx),
+) -> MenuItem<AppState> {
+    let mut item = MenuItem::new(title, action).id(id);
+    if let Some(menu) = menu {
+        item = item.menu(menu);
+    }
+    if let Some(shortcut) = keys.and_then(|k| k.parse::<Shortcut>().ok()) {
+        item = item.key_equivalent(shortcut).keys_first();
+    }
+    item
+}
+
+/// GitHub Desktop's macOS menu bar. Elsewhere Rune reports native menus as unsupported and the
+/// same commands stay reachable through `on_key`; headless runs can still fire them by id.
+fn with_menus(app: App<AppState>) -> App<AppState> {
+    let items = [
+        MenuItem::about("About GitHub Runetop", |s, _| {
+            run_command(s, AppCommand::About);
+        }),
+        command_item("Settings…", "app.settings", None, Some("mod+comma"), |s, _| {
+            run_command(s, AppCommand::Preferences);
+        }),
+        command_item("New Repository…", "file.new-repository", Some("File"), Some("mod+n"), |s, _| {
+            run_command(s, AppCommand::NewRepository);
+        }),
+        command_item("Add Local Repository…", "file.add-local", Some("File"), Some("mod+o"), |s, _| {
+            run_command(s, AppCommand::AddLocalRepository);
+        }),
+        command_item("Clone Repository…", "file.clone", Some("File"), Some("mod+shift+o"), |s, _| {
+            run_command(s, AppCommand::CloneRepository);
+        }),
+        command_item("Show Changes", "view.changes", Some("View"), Some("mod+1"), |s, _| {
+            run_command(s, AppCommand::ShowChanges);
+        }),
+        command_item("Show History", "view.history", Some("View"), Some("mod+2"), |s, _| {
+            run_command(s, AppCommand::ShowHistory);
+        }),
+        MenuItem::separator().menu("View"),
+        command_item("Show Repository List", "view.repositories", Some("View"), Some("mod+t"), |s, _| {
+            run_command(s, AppCommand::ShowRepositoryList);
+        }),
+        command_item("Show Branches List", "view.branches", Some("View"), Some("mod+b"), |s, _| {
+            run_command(s, AppCommand::ShowBranchesList);
+        }),
+        command_item("Show Worktrees List", "view.worktrees", Some("View"), Some("mod+shift+w"), |s, _| {
+            run_command(s, AppCommand::ShowWorktreesList);
+        }),
+        MenuItem::separator().menu("View"),
+        command_item("Filter Changed Files", "view.filter-changes", Some("View"), Some("mod+f"), |s, _| {
+            run_command(s, AppCommand::FilterChangedFiles);
+        }),
+        command_item("Push", "repository.push", Some("Repository"), Some("mod+p"), |s, _| {
+            run_command(s, AppCommand::Push);
+        }),
+        command_item("Pull", "repository.pull", Some("Repository"), Some("mod+shift+p"), |s, _| {
+            run_command(s, AppCommand::Pull);
+        }),
+        command_item("Fetch", "repository.fetch", Some("Repository"), Some("mod+shift+f"), |s, _| {
+            run_command(s, AppCommand::Fetch);
+        }),
+        MenuItem::separator().menu("Repository"),
+        command_item(
+            "Open in External Editor",
+            "repository.open-editor",
+            Some("Repository"),
+            Some("mod+shift+a"),
+            |s, _| {
+                run_command(s, AppCommand::OpenInEditor);
+            },
+        ),
+        command_item("Open in Terminal", "repository.open-terminal", Some("Repository"), Some("ctrl+backquote"), |s, _| {
+            run_command(s, AppCommand::OpenInTerminal);
+        }),
+        command_item("View on GitHub", "repository.view-on-github", Some("Repository"), Some("mod+shift+g"), |s, _| {
+            run_command(s, AppCommand::ViewOnGitHub);
+        }),
+        MenuItem::separator().menu("Repository"),
+        command_item("New Worktree…", "repository.new-worktree", Some("Repository"), None, |s, _| {
+            run_command(s, AppCommand::NewWorktree);
+        }),
+        command_item("Repository Settings…", "repository.settings", Some("Repository"), None, |s, _| {
+            run_command(s, AppCommand::RepositorySettings);
+        }),
+        command_item("New Branch…", "branch.new", Some("Branch"), Some("mod+shift+n"), |s, _| {
+            run_command(s, AppCommand::NewBranch);
+        }),
+        command_item(
+            "Merge into Current Branch…",
+            "branch.merge",
+            Some("Branch"),
+            Some("mod+shift+m"),
+            |s, _| {
+                run_command(s, AppCommand::MergeIntoCurrentBranch);
+            },
+        ),
+        MenuItem::separator().menu("Branch"),
+        command_item("Stash All Changes", "branch.stash-all", Some("Branch"), Some("mod+shift+s"), |s, _| {
+            run_command(s, AppCommand::StashAllChanges);
+        }),
+        command_item("Discard All Changes…", "branch.discard-all", Some("Branch"), None, |s, _| {
+            run_command(s, AppCommand::DiscardAllChanges);
+        }),
+        command_item("Keyboard Shortcuts", "help.shortcuts", Some("Help"), Some("mod+slash"), |s, _| {
+            run_command(s, AppCommand::KeyboardShortcuts);
+        }),
+    ];
+    items
+        .into_iter()
+        .fold(app.standard_menus(), |app, item| app.menu_item(item))
+}
+
 fn on_key(s: &mut AppState, key: &KeyEvent, tx: &mut Tx) -> bool {
-    let cmd = key.mods.cmd || key.mods.ctrl;
     let shift = key.mods.shift;
+    // ⌥ and, on macOS, ⌃ chords belong to the system (⌃⌘F is Enter Full Screen).
+    let foreign = key.mods.alt || (cfg!(target_os = "macos") && key.mods.ctrl);
     match &key.key {
         Key::Escape => s.close_overlays(),
-        Key::Text(t_str) if cmd && t_str.len() == 1 => match t_str.chars().next().unwrap_or(' ').to_ascii_lowercase() {
-            '1' => {
-                s.set_tab(SidebarTab::Changes);
-                true
-            }
-            '2' => {
-                s.set_tab(SidebarTab::History);
-                true
-            }
-            't' => {
-                s.toggle_foldout(Foldout::Repositories);
-                true
-            }
-            'b' => {
-                s.toggle_foldout(Foldout::Branches);
-                true
-            }
-            'w' if shift => {
-                if !s.worktrees.is_empty() {
-                    s.toggle_foldout(Foldout::Worktrees);
-                }
-                true
-            }
-            'n' if shift => {
-                s.modal_field_1.clear();
-                s.dialog = Dialog::CreateBranch { from_commit: None, use_default_branch: false };
-                true
-            }
-            'n' => {
-                s.execute_context_action(ContextMenuAction::OpenCreateRepoDialog);
-                true
-            }
-            'o' if shift => {
-                s.execute_context_action(ContextMenuAction::OpenCloneDialog);
-                true
-            }
-            'o' => {
-                s.execute_context_action(ContextMenuAction::OpenAddLocalDialog);
-                true
-            }
-            'p' if shift => {
-                s.execute_context_action(ContextMenuAction::PullOrigin);
-                true
-            }
-            'p' => {
-                if let Some(repo_path) = s.active_repo_path() {
-                    let branch = s.current_branch_name().to_string();
-                    let set_upstream = s.status.upstream.is_none();
-                    s.send_bg(BgCommand::Push {
-                        repo_path,
-                        branch,
-                        set_upstream,
-                        force_with_lease: false,
-                    });
-                }
-                true
-            }
-            'f' if shift => {
-                s.execute_context_action(ContextMenuAction::FetchOrigin);
-                true
-            }
-            'f' => {
-                if s.active_tab == SidebarTab::Changes {
-                    s.show_changes_filter = !s.show_changes_filter;
-                    if !s.show_changes_filter {
-                        s.changes_filter.clear();
-                    }
-                }
-                true
-            }
-            'm' if shift => {
-                s.merge_preview = None;
-                s.dialog = Dialog::MergeOrRebase {
-                    mode: MergeDialogMode::Merge,
-                    selected_branch: None,
-                };
-                true
-            }
-            'g' if shift => {
-                s.execute_context_action(ContextMenuAction::ViewRepoOnGitHub);
-                true
-            }
-            'a' if shift => {
-                if let (Some(p), Some(ed)) = (s.active_repo_path(), s.selected_editor().cloned())
-                    && let Err(err) = persist::open_in_editor(&ed, &p) {
-                        s.push_toast(format!("Open failed: {err}"), true);
-                    }
-                true
-            }
-            's' if shift => {
-                s.execute_context_action(ContextMenuAction::StashAllChanges);
-                true
-            }
-            ',' => {
-                s.dialog = Dialog::Preferences { tab: SettingsTab::Accounts };
-                true
-            }
-            '/' | '?' => {
-                s.dialog = Dialog::KeyboardShortcuts;
-                true
-            }
-            'z' if !shift => {
-                if s.undo_commit.is_some() && s.active_tab == SidebarTab::Changes {
-                    s.execute_context_action(ContextMenuAction::UndoCommit);
-                    return true;
-                }
-                false
-            }
-            _ => false,
-        },
-        Key::Enter if cmd => {
-            if s.active_tab == SidebarTab::Changes && s.can_commit() {
-                s.trigger_commit();
-                let _ = tx;
+        Key::Command('z') if !shift && !foreign => {
+            // Undo the last commit, as GitHub Desktop's banner does. A focused text field has
+            // already had ⌘Z for its own undo.
+            if !tx.key_repeat()
+                && !s.undo_in_flight
+                && s.progress.is_none()
+                && s.undo_commit.is_some()
+                && s.active_tab == SidebarTab::Changes
+                && s.dialog == Dialog::None
+                && s.foldout == Foldout::None
+            {
+                s.execute_context_action(ContextMenuAction::UndoCommit);
                 return true;
             }
             false
         }
+        // Ctrl+` opens the terminal: on macOS it arrives as text with ⌃ held, elsewhere Ctrl is
+        // the primary modifier and it arrives as a command chord.
+        Key::Command('`') if !cfg!(target_os = "macos") && !shift && !key.mods.alt => {
+            tx.key_repeat() || run_command(s, AppCommand::OpenInTerminal)
+        }
         Key::Text(t_str) if key.mods.ctrl && t_str == "`" => {
-            if let (Some(p), Some(sh)) = (s.active_repo_path(), s.selected_shell().cloned())
-                && let Err(err) = persist::open_in_shell(&sh, &p) {
-                    s.push_toast(format!("Open terminal failed: {err}"), true);
-                }
-            true
+            tx.key_repeat() || run_command(s, AppCommand::OpenInTerminal)
+        }
+        Key::Command(c) if !foreign => match chord_command(*c, shift) {
+            // A held chord fires once; its repeats are swallowed so the menu item doesn't fire.
+            Some(_) if tx.key_repeat() => true,
+            Some(command) => run_command(s, command),
+            None => false,
+        },
+        Key::Enter if key.mods.cmd => {
+            if s.active_tab == SidebarTab::Changes
+                && s.dialog == Dialog::None
+                && s.foldout == Foldout::None
+                && s.context_menu.is_none()
+                && !s.diff_options_open
+                && s.can_commit()
+            {
+                s.trigger_commit();
+                return true;
+            }
+            false
         }
         _ => false,
     }
@@ -349,26 +595,76 @@ fn empty_no_repositories(t: &theme::GitTheme) -> El {
         )
 }
 
+/// The sidebar pane for `tab` enters from, and leaves toward, its own tab's side: Changes on
+/// the left, History on the right. Switching to History slides Changes out to the left while
+/// History comes in from the right (and the reverse), and the outgoing pane has faded before
+/// the incoming one shows, so they never draw over each other. Each pane's direction is fixed,
+/// so the exit never depends on a direction captured before the switch.
+fn tab_pane_transition(tab: SidebarTab) -> Transition {
+    let side = match tab {
+        SidebarTab::Changes => -18.0,
+        SidebarTab::History => 18.0,
+    };
+    let slide = Transition::offset(side, 0.0).combined(Transition::opacity());
+    let mut transition = Transition::asymmetric(slide, slide);
+    transition.insertion.opacity_window = (0.45, 1.0);
+    transition.removal.opacity_window = (0.30, 1.0);
+    transition
+}
+
+/// GitHub Desktop's 28px titlebar strip above the toolbar on macOS and Windows: it holds the
+/// traffic lights (or Rune's caption buttons) and moves the window. The title is centred in the
+/// window and kept clear of the controls at both ends.
+fn titlebar_strip(s: &AppState, t: &theme::GitTheme, cx: &Cx<AppState>) -> Option<El> {
+    let height = theme::titlebar_strip_height();
+    if height <= 0.0 {
+        return None;
+    }
+    let insets = cx.chrome_insets();
+    let clear = insets.leading.max(insets.trailing);
+    let title = match s.selected_repo() {
+        Some(repo) => format!("{} — GitHub Runetop", repo.display_name()),
+        None => "GitHub Runetop".to_string(),
+    };
+    Some(
+        row()
+            .key("titlebar-strip")
+            .w_full()
+            .h(height)
+            .px(clear)
+            .center()
+            .fill(t.toolbar_bg)
+            .border_sides([0.0, 0.0, 1.0, 0.0], t.toolbar_border)
+            .window_drag()
+            .child(
+                text(title)
+                    .font(FONT_SM_MEDIUM)
+                    .color(t.toolbar_secondary)
+                    .truncate(),
+            ),
+    )
+}
+
 fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    // Web-style focus: every button, tab and checkbox is a Tab stop and takes focus on click.
+    cx.web_focus();
     let t = s.theme();
     let inset = cx.titlebar_inset();
 
+    let strip = titlebar_strip(s, &t, cx);
     let top_bar = toolbar::view(s, &t, inset);
 
     let main_body = if s.selected_repo().is_none() {
         empty_no_repositories(&t)
     } else {
-        let dir = if s.tab_direction >= 0 { 18.0 } else { -18.0 };
-        let tab_transition = Transition::offset(dir, 0.0).combined(Transition::opacity());
-
         let sidebar_content = match s.active_tab {
             SidebarTab::Changes => changes::sidebar(s, &t)
                 .key("sidebar-changes-pane")
-                .transition(tab_transition)
+                .transition(tab_pane_transition(SidebarTab::Changes))
                 .transition_motion(SPRING_TAB, SPRING_TAB),
             SidebarTab::History => history::sidebar(s, &t)
                 .key("sidebar-history-pane")
-                .transition(tab_transition)
+                .transition(tab_pane_transition(SidebarTab::History))
                 .transition_motion(SPRING_TAB, SPRING_TAB),
         };
 
@@ -390,10 +686,15 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .cursor(Cursor::ResizeColumn)
             .hover_fill(t.accent.alpha(0.35))
             .on_drag(|s: &mut AppState, drag: &mut Drag, tx: &mut Tx| {
+                // `drag.x` is in the 4px grip's own coordinates, so the width follows the
+                // pointer's travel from the width the press started at.
                 match drag.phase {
-                    Phase::Down => s.dragging_sidebar_resize = true,
+                    Phase::Down => {
+                        drag.data = s.sidebar_width;
+                        s.dragging_sidebar_resize = true;
+                    }
                     Phase::Move => {
-                        let next = (drag.x).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
+                        let next = (drag.data + drag.dx).clamp(SIDEBAR_MIN_W, SIDEBAR_MAX_W);
                         if (next - s.sidebar_width).abs() > 0.5 {
                             s.sidebar_width = next;
                             tx.instant();
@@ -401,6 +702,10 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                     }
                     Phase::Up => {
                         s.dragging_sidebar_resize = false;
+                        if drag.cancelled() {
+                            s.sidebar_width = drag.data;
+                            return;
+                        }
                         s.store.prefs.sidebar_width = s.sidebar_width.round() as u32;
                         s.save_prefs();
                     }
@@ -429,12 +734,11 @@ fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .child(right_pane.grow(1.0).min_w(0.0).h_full())
     };
 
-    let mut shell = col()
-        .key("app-shell")
-        .w_full()
-        .h_full()
-        .fill(t.bg)
-        .child(top_bar);
+    let mut shell = col().key("app-shell").w_full().h_full().fill(t.bg);
+    if let Some(strip) = strip {
+        shell = shell.child(strip);
+    }
+    shell = shell.child(top_bar);
 
     if let Some(banner) = dialogs::banner_view(s, &t) {
         shell = shell.child(banner);
@@ -476,5 +780,11 @@ fn main() {
         on_key: Some(on_key),
         ..AppSpec::new("GitHub Runetop", (1280.0, 820.0), init, view)
     };
-    rune::run(spec);
+    let app = App::new(spec);
+    // macOS: full-size content with drag regions and the traffic lights centred in the 28px
+    // strip. Windows: Rune's custom frame with its caption buttons in the strip, no native title
+    // bar. Linux keeps the native frame, as GitHub Desktop does.
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    let app = app.titlebar(rune::Titlebar::new(theme::TITLEBAR_HEIGHT));
+    with_menus(app).run();
 }

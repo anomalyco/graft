@@ -13,7 +13,24 @@ use rune_kit::syntax::{Syntax, SyntaxTheme};
 use crate::icons;
 
 /// Exact GitHub Desktop layout metrics (app/styles/_variables.scss).
+/// Exact GitHub Desktop 28px macOS/Windows titlebar strip above the 50px toolbar.
+/// On Linux we use the native OS frame (0px custom strip), matching GitHub Desktop.
+pub const TITLEBAR_HEIGHT: f32 = 28.0;
 pub const TOOLBAR_HEIGHT: f32 = 50.0;
+
+#[inline]
+pub const fn titlebar_strip_height() -> f32 {
+    if cfg!(any(target_os = "macos", target_os = "windows")) {
+        TITLEBAR_HEIGHT
+    } else {
+        0.0
+    }
+}
+
+#[inline]
+pub const fn top_chrome_height() -> f32 {
+    titlebar_strip_height() + TOOLBAR_HEIGHT
+}
 pub const TAB_BAR_HEIGHT: f32 = 29.0;
 pub const FILE_ROW_HEIGHT: f32 = 29.0;
 pub const COMMIT_ROW_HEIGHT: f32 = 50.0;
@@ -126,7 +143,6 @@ pub struct GitTheme {
     pub toolbar_text: Color,
     pub toolbar_secondary: Color,
     pub toolbar_badge_bg: Color,
-    pub window_close_hover: Color,
 
     // Tabs
     pub tab_bg: Color,
@@ -295,7 +311,6 @@ impl GitTheme {
             toolbar_text: c.text_base,
             toolbar_secondary: c.text_muted,
             toolbar_badge_bg: quiet_fill,
-            window_close_hover: c.danger.fg.mix(c.danger.border, 0.35),
 
             tab_bg: box_bg,
             tab_hover_bg: over(c.hover, box_bg),
@@ -611,11 +626,12 @@ pub fn input_box<S: 'static>(
     placeholder: impl Into<String>,
     access: fn(&mut S) -> &mut TextEdit,
 ) -> El {
-    input_with_trailing(t, key, edit, placeholder, access, None)
+    input_with_trailing(t, key, edit, placeholder, access, None, None::<fn(&mut S)>)
 }
 
 /// input_box with a trailing slot inside the box (a counter, a clear button), kept clear of the
-/// clipped value by a 6px gap.
+/// clipped value by a 6px gap; on_submit runs when Return is pressed in it (a form's default
+/// action).
 pub fn input_with_trailing<S: 'static>(
     t: &GitTheme,
     key: impl Into<String>,
@@ -623,16 +639,9 @@ pub fn input_with_trailing<S: 'static>(
     placeholder: impl Into<String>,
     access: fn(&mut S) -> &mut TextEdit,
     trailing: Option<El>,
+    on_submit: Option<impl Fn(&mut S) + 'static>,
 ) -> El {
-    input_field(
-        t,
-        key,
-        edit,
-        placeholder,
-        access,
-        trailing,
-        None::<fn(&mut S)>,
-    )
+    input_field(t, key, edit, placeholder, access, trailing, on_submit)
 }
 
 /// input_box that runs on_submit when Return is pressed in it (a search that reaches past the

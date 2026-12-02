@@ -90,9 +90,14 @@ pub fn read_commit_details(repo_path: &Path, commits: &[Commit]) -> Result<Commi
     };
 
     // A single commit diffs against its parent (or the empty tree when it is a root commit);
-    // a multi-select diffs the whole range from the oldest commit's parent to the newest.
+    // `-m --first-parent` makes `diff-tree` report a merge commit's changes instead of nothing.
+    // A multi-select diffs the whole range from the oldest commit's parent to the newest.
     let revs: Vec<String> = if commits.len() == 1 {
-        vec!["--root".to_string(), newest.sha.clone()]
+        vec![
+            "--root".to_string(),
+            "--diff-merges=first-parent".to_string(),
+            newest.sha.clone(),
+        ]
     } else {
         let base = commits
             .last()

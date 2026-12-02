@@ -17,13 +17,13 @@ use crate::diff_view;
 use crate::icons;
 use crate::state::{
     AppState, BgCommand, CompareTab, ContextMenuAction, ContextMenuItem, ContextMenuState, Dialog,
-    DragState, copy_to_clipboard,
+    DragState, MergeDialogMode, copy_to_clipboard,
 };
 use crate::theme::{
     self, COMMIT_FILES_MAX_W, COMMIT_FILES_MIN_W, COMMIT_ROW_HEIGHT, CONTROL_HEIGHT,
     FILE_ROW_HEIGHT, FONT_MD, FONT_MONO_SM, FONT_SM, FONT_SM_MEDIUM, FONT_SM_NUM, FONT_UI,
     FONT_UI_MEDIUM, FONT_UI_SEMIBOLD, FONT_XS, GitTheme, HOVER_IN, HOVER_OUT, RADIUS, RADIUS_SM,
-    SPACING, SPRING_TAB, TAB_BAR_HEIGHT, TOOLBAR_HEIGHT, avatar_badge, secondary_button,
+    SPACING, SPRING_TAB, TAB_BAR_HEIGHT, avatar_badge, secondary_button, top_chrome_height,
 };
 
 /// Widest a tag pill gets before its name truncates.
@@ -55,6 +55,10 @@ pub fn sidebar(s: &AppState, t: &GitTheme) -> El {
             (None, _) => &[],
         };
         Rc::new(list.to_vec())
+    } else if s.history_search_active.is_some() {
+        // A search reaches past the loaded branch log (authors, regexes, full SHAs), so its
+        // results are shown as Git returned them instead of being filtered again here.
+        Rc::new(s.commits.clone())
     } else {
         let query = s.history_filter.text.trim().to_lowercase();
         Rc::new(
@@ -97,6 +101,13 @@ pub fn sidebar(s: &AppState, t: &GitTheme) -> El {
     if !s.compare_mode && s.commits.len() >= 100 {
         root = root.child(load_older_button(s, t));
     }
+    if s.compare_mode
+        && s.compare_tab == CompareTab::Behind
+        && let Some(data) = s.compare_data.as_ref()
+        && !data.behind.is_empty()
+    {
+        root = root.child(merge_into_bar(s, t, &data.base_branch));
+    }
     root.child(theme::sidebar_divider(t))
 }
 
@@ -109,7 +120,7 @@ pub fn detail_pane(s: &AppState, t: &GitTheme) -> El {
     }
 
     let header = if details.commits.len() > 1 {
-        multi_commit_header(t, details)
+        multi_commit_header(s, t, details)
     } else {
         commit_header(s, t, details)
     };
@@ -184,6 +195,11 @@ fn filter_bar(s: &AppState, t: &GitTheme) -> El {
                     // Return searches the whole history, past the commits loaded so far;
                     // an empty filter brings the branch log back.
                     let query = s.history_filter.text.trim().to_string();
+                    s.history_search_active = if query.is_empty() {
+                        None
+                    } else {
+                        Some(query.clone())
+                    };
                     if query.is_empty() {
                         s.request_refresh();
                     } else if let Some(repo_path) = s.active_repo_path() {
@@ -413,6 +429,40 @@ fn load_older_button(s: &AppState, t: &GitTheme) -> El {
         )
 }
 
+/// Behind commits are missing from the current branch, so the list ends with the merge that
+/// brings them in.
+fn merge_into_bar(s: &AppState, t: &GitTheme, base: &str) -> El {
+    let current = s.current_branch_name().to_string();
+    let source_branch = base.to_string();
+    row()
+        .key("history-compare-merge")
+        .w_full()
+        .padding(SPACING)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
+        .child(
+            secondary_button(
+                t,
+                "history-compare-merge-button",
+                format!("Merge {base} into {current}"),
+                true,
+                move |s: &mut AppState, _tx: &mut Tx| {
+                    s.merge_preview = None;
+                    s.dialog = Dialog::MergeOrRebase {
+                        mode: MergeDialogMode::Merge,
+                        selected_branch: Some(source_branch.clone()),
+                    };
+                    if let Some(repo_path) = s.active_repo_path() {
+                        s.send_bg(BgCommand::PreviewMerge {
+                            repo_path,
+                            source_branch: source_branch.clone(),
+                        });
+                    }
+                },
+            )
+            .w_full(),
+        )
+}
+
 fn commit_matches(commit: &Commit, query: &str) -> bool {
     if query.is_empty() {
         return true;
@@ -421,6 +471,43 @@ fn commit_matches(commit: &Commit, query: &str) -> bool {
         || commit.body.to_lowercase().contains(query)
         || commit.author_name.to_lowercase().contains(query)
         || commit.short_sha.starts_with(query)
+        || commit.sha.starts_with(query)
+}
+
+/// Loads a commit picked from the list on screen when it lives outside the branch log that
+/// `select_commit` searches (Compare's Ahead and Behind commits).
+fn load_visible_commit(s: &mut AppState, rows: &Rc<Vec<Commit>>, sha: &str) {
+    if s.fixture_mode
+        || s.selected_commit_shas.len() != 1
+        || s.commits.iter().any(|commit| commit.sha == sha)
+    {
+        return;
+    }
+    if let (Some(repo_path), Some(commit)) = (
+        s.active_repo_path(),
+        rows.iter().find(|commit| commit.sha == sha),
+    ) {
+        s.send_bg(BgCommand::LoadCommitDetails {
+            repo_path,
+            commits: vec![commit.clone()],
+        });
+    }
+}
+
+/// Squash rewrites one unbroken run of the log, so a cmd-clicked selection that skips commits
+/// cannot be squashed.
+fn selection_contiguous(s: &AppState) -> bool {
+    let mut positions: Vec<usize> = s
+        .selected_commit_shas
+        .iter()
+        .filter_map(|sha| s.commits.iter().position(|commit| &commit.sha == sha))
+        .collect();
+    // Compare commits aren't part of the branch log, so leave that selection's Squash alone.
+    if positions.len() < s.selected_commit_shas.len() {
+        return true;
+    }
+    positions.sort_unstable();
+    positions.windows(2).all(|pair| pair[1] == pair[0] + 1)
 }
 
 /// A 50px commit row: the summary line carries the tags and the unpushed arrow at its end, so
@@ -570,19 +657,7 @@ fn commit_row(
     row_el = row_el.on_press_tx(move |s: &mut AppState, tx: &mut Tx| {
         let mods = tx.mods();
         s.select_commit(press_sha.clone(), mods.cmd || mods.ctrl, mods.shift);
-        // Compare commits live outside the branch log that `select_commit` searches.
-        let pressed = press_sha.clone();
-        if !s.fixture_mode
-            && s.selected_commit_shas.len() == 1
-            && !s.commits.iter().any(|commit| commit.sha == pressed)
-            && let Some(repo_path) = s.active_repo_path()
-            && let Some(commit) = press_rows.iter().find(|commit| commit.sha == pressed)
-        {
-            s.send_bg(BgCommand::LoadCommitDetails {
-                repo_path,
-                commits: vec![commit.clone()],
-            });
-        }
+        load_visible_commit(s, &press_rows, &press_sha);
     });
 
     let drag_sha = sha.clone();
@@ -615,7 +690,7 @@ fn commit_row(
                     pointer_y,
                     hover_squash_index: None,
                     hover_reorder_before: None,
-                    hover_branch_target: pointer_y < TOOLBAR_HEIGHT,
+                    hover_branch_target: pointer_y < top_chrome_height(),
                 };
             }
             Phase::Move => {
@@ -663,7 +738,7 @@ fn commit_row(
                     pointer_y,
                     hover_squash_index,
                     hover_reorder_before,
-                    hover_branch_target: pointer_y < TOOLBAR_HEIGHT,
+                    hover_branch_target: pointer_y < top_chrome_height(),
                 };
             }
             Phase::Up => {
@@ -704,7 +779,13 @@ fn commit_row(
                 if let Some(gap) = hover_reorder_before
                     && let Some(repo_path) = s.active_repo_path()
                 {
-                    let before_sha = drag_rows.get(gap).map(|commit| commit.sha.clone());
+                    // The move lands above the row before the gap: gap 0 is the newest commit
+                    // (the end of the rebase todo), a gap takes the row above it as "before".
+                    let before_sha = if gap == 0 {
+                        None
+                    } else {
+                        drag_rows.get(gap - 1).map(|commit| commit.sha.clone())
+                    };
                     s.send_bg(BgCommand::ReorderCommits {
                         repo_path,
                         moved_shas: shas,
@@ -716,6 +797,7 @@ fn commit_row(
     });
 
     let menu_sha = sha.clone();
+    let menu_rows = rows.clone();
     row_el.on_secondary_press(move |s: &mut AppState, press: PointerPress, _tx: &mut Tx| {
         if !s
             .selected_commit_shas
@@ -724,6 +806,7 @@ fn commit_row(
         {
             s.select_commit(menu_sha.clone(), false, false);
         }
+        load_visible_commit(s, &menu_rows, &menu_sha);
         let head_commit = s.commits.first();
         let head = head_commit
             .map(|commit| commit.sha == menu_sha)
@@ -732,7 +815,7 @@ fn commit_row(
             && head_commit
                 .map(|commit| commit.is_unpushed)
                 .unwrap_or(false);
-        let multi = s.selected_commit_shas.len() > 1;
+        let multi = s.selected_commit_shas.len() > 1 && selection_contiguous(s);
         let on_github = s
             .selected_repo()
             .and_then(|repo| repo.github_owner_repo())
@@ -948,8 +1031,9 @@ fn commit_header(s: &AppState, t: &GitTheme, details: &CommitDetails) -> El {
     header.child(meta)
 }
 
-fn multi_commit_header(t: &GitTheme, details: &CommitDetails) -> El {
+fn multi_commit_header(s: &AppState, t: &GitTheme, details: &CommitDetails) -> El {
     let count = details.commits.len();
+    let contiguous = selection_contiguous(s);
     let all_shas: Vec<String> = details
         .commits
         .iter()
@@ -964,7 +1048,7 @@ fn multi_commit_header(t: &GitTheme, details: &CommitDetails) -> El {
     let source_shas = all_shas[..all_shas.len().saturating_sub(1)].to_vec();
     let cherry_pick_shas = all_shas;
 
-    col()
+    let mut header = col()
         .key("commit-summary")
         .w_full()
         .fill(t.box_alt_bg)
@@ -988,7 +1072,7 @@ fn multi_commit_header(t: &GitTheme, details: &CommitDetails) -> El {
                     t,
                     "history-squash-selected",
                     "Squash",
-                    true,
+                    contiguous,
                     move |s: &mut AppState, _tx: &mut Tx| {
                         s.modal_field_1.replace_text(target_summary.clone());
                         s.modal_textarea.clear();
@@ -1010,8 +1094,15 @@ fn multi_commit_header(t: &GitTheme, details: &CommitDetails) -> El {
                         };
                     },
                 )),
-        )
-        .child(row().w_full().child(commit_stats(t, details)))
+        );
+    if !contiguous {
+        header = header.child(
+            text("Squash needs a contiguous range of commits.")
+                .font(FONT_SM)
+                .color(t.text_secondary),
+        );
+    }
+    header.child(row().w_full().child(commit_stats(t, details)))
 }
 
 /// File count and line stats with tabular numerals.
@@ -1143,7 +1234,17 @@ fn commit_file_row(
     let change = file.clone();
     let commit_shas = shas.clone();
 
-    let label = theme::path_text(&file.path, t.text_secondary, t.text, 530.0).grow(1.0);
+    let label = match file.old_path.as_deref() {
+        Some(old) => row()
+            .grow(1.0)
+            .min_w(0.0)
+            .gap(4.0)
+            .center_y()
+            .child(theme::path_text(old, t.text_muted, t.text_muted, 530.0).shrink())
+            .child(text("→").font(FONT_UI).color(t.text_muted))
+            .child(theme::path_text(&file.path, t.text_secondary, t.text, 530.0).grow(1.0)),
+        None => theme::path_text(&file.path, t.text_secondary, t.text, 530.0).grow(1.0),
+    };
 
     let mut meta = row()
         .w_full()

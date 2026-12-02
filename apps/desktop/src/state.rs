@@ -169,6 +169,7 @@ pub enum Dialog {
         target_branch: Option<String>,
     },
     CreateWorktree {
+        repo_id: Option<RepoId>,
         create_new_branch: bool,
     },
     RenameWorktree {
@@ -186,6 +187,14 @@ pub enum Dialog {
     DiscardChanges {
         paths: Vec<String>,
         discard_all: bool,
+    },
+    ConfirmRemoveRepo {
+        repo_id: RepoId,
+        name: String,
+    },
+    ConfirmDiscardStash {
+        index: usize,
+        branch: String,
     },
     ForcePushConfirm {
         branch: String,
@@ -280,8 +289,16 @@ pub enum ContextMenuAction {
     OpenRepoInShell(RepoId),
     RevealRepo(RepoId),
     RenameRepoAlias(RepoId),
+    OpenRepositorySettings(RepoId),
     NewWorktreeForRepo(RepoId),
     RemoveRepo(RepoId),
+    DiscardSelectedLines,
+    CheckoutPullRequest {
+        number: u64,
+        head_ref: String,
+        head_sha: String,
+        head_repo_clone_url: Option<String>,
+    },
     // Worktree actions
     OpenWorktreeInEditor(PathBuf),
     OpenWorktreeInShell(PathBuf),
@@ -420,7 +437,15 @@ pub enum BgCommand {
     AbortOp { repo_path: PathBuf, op: RepoOperationState },
     ResolveConflict { repo_path: PathBuf, path: String, use_theirs: bool },
     DiscardFiles { repo_path: PathBuf, files: Vec<FileChange>, permanently: bool },
+    DiscardSelectedLines { repo_path: PathBuf, file: FileChange, selection: LineSelection },
     DiscardAll { repo_path: PathBuf },
+    CheckoutPullRequest {
+        repo_path: PathBuf,
+        number: u64,
+        head_ref: String,
+        head_sha: String,
+        head_repo_clone_url: Option<String>,
+    },
     IgnorePattern { repo_path: PathBuf, pattern: String },
     StashAll { repo_path: PathBuf, branch_name: String },
     RestoreStash { repo_path: PathBuf, index: usize, drop_after: bool },
@@ -530,7 +555,13 @@ pub struct AppState {
     pub active_stash_file: Option<String>,
     pub active_diff: Option<FileDiffData>,
     pub diff_context_lines: u32,
+    pub diff_revision: u64,
+    pub force_large_paths: BTreeSet<String>,
     pub diff_options_open: bool,
+    pub undo_in_flight: bool,
+    pub stash_in_flight: bool,
+    pub history_search_active: Option<String>,
+    pub repo_generation: u64,
     pub image_diff_mode: ImageDiffMode,
     pub image_swipe_fraction: f32,
     pub image_onion_opacity: f32,
@@ -631,7 +662,13 @@ impl AppState {
             active_stash_file: None,
             active_diff: None,
             diff_context_lines: 3,
+            diff_revision: 1,
+            force_large_paths: BTreeSet::new(),
             diff_options_open: false,
+            undo_in_flight: false,
+            stash_in_flight: false,
+            history_search_active: None,
+            repo_generation: 1,
             image_diff_mode: ImageDiffMode::TwoUp,
             image_swipe_fraction: 0.5,
             image_onion_opacity: 0.5,
@@ -815,29 +852,52 @@ impl AppState {
     pub fn select_repository(&mut self, repo_id: RepoId) {
         self.store.selected_repo_id = Some(repo_id);
         self.active_worktree_path = None;
-        self.foldout = Foldout::None;
-        self.active_change_path = None;
-        self.active_diff = None;
-        self.selected_commit_shas.clear();
-        self.commit_details = None;
-        self.commit_file_diff = None;
-        self.viewing_stash = false;
-        self.undo_commit = None;
-        self.pull_requests.clear();
-        self.compare_mode = false;
-        self.compare_data = None;
+        self.reset_repo_scoped_state();
         self.save_prefs();
         self.request_refresh();
+        self.request_github_metadata();
     }
 
     pub fn switch_worktree(&mut self, path: PathBuf) {
-        self.active_worktree_path = Some(path.clone());
-        self.foldout = Foldout::None;
-        self.active_change_path = None;
-        self.active_diff = None;
+        self.active_worktree_path = Some(path);
+        self.reset_repo_scoped_state();
         self.request_refresh();
     }
 
+    pub fn reset_repo_scoped_state(&mut self) {
+        self.repo_generation = self.repo_generation.wrapping_add(1);
+        self.foldout = Foldout::None;
+        self.status = WorkingTreeStatus::default();
+        self.branches.clear();
+        self.worktrees.clear();
+        self.commits.clear();
+        self.tags.clear();
+        self.selected_change_paths.clear();
+        self.active_change_path = None;
+        self.active_diff = None;
+        self.diff_context_lines = 3;
+        self.diff_revision = self.diff_revision.wrapping_add(1);
+        self.force_large_paths.clear();
+        self.selected_commit_shas.clear();
+        self.commit_details = None;
+        self.active_commit_file = None;
+        self.commit_file_diff = None;
+        self.viewing_stash = false;
+        self.active_stash_file = None;
+        self.undo_commit = None;
+        self.undo_in_flight = false;
+        self.stash_in_flight = false;
+        self.amend_mode = false;
+        self.pull_requests.clear();
+        self.autocomplete_items.clear();
+        self.compare_mode = false;
+        self.compare_data = None;
+        self.merge_preview = None;
+        self.history_search_active = None;
+        self.banner = Banner::None;
+    }
+
+    /// Trigger a fast local-only git refresh + fs watcher update (never hits GitHub network).
     pub fn request_refresh(&self) {
         if self.fixture_mode {
             return;
@@ -852,20 +912,52 @@ impl AppState {
                 default_branch,
             });
             self.send_bg(BgCommand::WatchRepo { repo_path });
-            if let (Some(acc), Some(repo)) = (self.active_account(), self.selected_repo())
-                && let Some((owner, name)) = repo.github_owner_repo() {
-                    self.send_bg(BgCommand::FetchPullRequests {
-                        account: acc.clone(),
-                        owner: owner.to_string(),
-                        repo: name.to_string(),
-                    });
-                    self.send_bg(BgCommand::FetchAutocomplete {
-                        account: acc.clone(),
-                        owner: owner.to_string(),
-                        repo: name.to_string(),
-                    });
-                }
         }
+    }
+
+    /// Fetch GitHub PRs and issue/collaborator autocomplete on explicit triggers (repo open / PR tab).
+    pub fn request_github_metadata(&self) {
+        if self.fixture_mode {
+            return;
+        }
+        if let (Some(acc), Some(repo)) = (self.active_account(), self.selected_repo())
+            && let Some((owner, name)) = repo.github_owner_repo()
+        {
+            self.send_bg(BgCommand::FetchPullRequests {
+                account: acc.clone(),
+                owner: owner.to_string(),
+                repo: name.to_string(),
+            });
+            self.send_bg(BgCommand::FetchAutocomplete {
+                account: acc.clone(),
+                owner: owner.to_string(),
+                repo: name.to_string(),
+            });
+        }
+    }
+
+    /// Find an authenticated account whose endpoint matches `enterprise_host` (or GitHub.com).
+    pub fn account_for_host(&self, enterprise_host: Option<&str>) -> Option<&GitAccount> {
+        if let Some(h) = enterprise_host {
+            let h_low = h.to_ascii_lowercase();
+            self.store
+                .accounts
+                .iter()
+                .find(|a| a.is_enterprise && a.endpoint.to_ascii_lowercase().contains(&h_low))
+        } else {
+            self.store
+                .accounts
+                .iter()
+                .find(|a| !a.is_enterprise)
+                .or_else(|| self.store.accounts.first())
+        }
+    }
+
+    pub fn clear_modal_fields(&mut self) {
+        self.modal_field_1.clear();
+        self.modal_field_2.clear();
+        self.modal_field_3.clear();
+        self.modal_textarea.clear();
     }
 
     pub fn select_change_file(&mut self, path: String) {
@@ -1035,7 +1127,18 @@ impl AppState {
                 }
             }
             ContextMenuAction::UndoCommit => {
+                if self.undo_in_flight || self.progress.is_some() {
+                    return;
+                }
                 if let Some(p) = repo_path {
+                    self.undo_in_flight = true;
+                    if let Some(info) = self.undo_commit.take()
+                        && self.commit_summary.text.trim().is_empty()
+                    {
+                        self.commit_summary.replace_text(info.summary);
+                        self.commit_description.replace_text(info.body);
+                        self.co_authors = info.co_authors;
+                    }
                     self.send_bg(BgCommand::UndoLastCommit { repo_path: p });
                 }
             }
@@ -1146,9 +1249,13 @@ impl AppState {
                 }
             }
             ContextMenuAction::CreateWorktreeForBranch(branch) => {
+                self.clear_modal_fields();
                 self.modal_field_1.replace_text(branch.replace('/', "-"));
                 self.modal_field_2.replace_text(branch);
-                self.dialog = Dialog::CreateWorktree { create_new_branch: false };
+                self.dialog = Dialog::CreateWorktree {
+                    repo_id: self.store.selected_repo_id.clone(),
+                    create_new_branch: false,
+                };
             }
             ContextMenuAction::OpenRepoInEditor(id) => {
                 if let (Some(r), Some(ed)) = (
@@ -1185,18 +1292,68 @@ impl AppState {
                 self.modal_field_1.replace_text(current);
                 self.dialog = Dialog::RepoAlias { repo_id: id };
             }
-            ContextMenuAction::NewWorktreeForRepo(_) => {
-                self.modal_field_1.clear();
-                self.modal_field_2.clear();
-                self.dialog = Dialog::CreateWorktree { create_new_branch: true };
+            ContextMenuAction::OpenRepositorySettings(id) => {
+                if self.store.selected_repo_id.as_ref() != Some(&id) {
+                    self.select_repository(id);
+                }
+                self.clear_modal_fields();
+                self.foldout = Foldout::None;
+                self.dialog = Dialog::RepositorySettings { tab: RepoSettingsTab::Remote };
+            }
+            ContextMenuAction::NewWorktreeForRepo(id) => {
+                self.clear_modal_fields();
+                self.dialog = Dialog::CreateWorktree {
+                    repo_id: Some(id),
+                    create_new_branch: true,
+                };
             }
             ContextMenuAction::RemoveRepo(id) => {
-                self.store.repositories.retain(|r| r.id != id);
-                if self.store.selected_repo_id.as_ref() == Some(&id) {
-                    self.store.selected_repo_id = self.store.repositories.first().map(|r| r.id.clone());
+                let target = self.store.repositories.iter().find(|r| r.id == id).cloned();
+                if let Some(repo) = target {
+                    if self.store.prefs.confirm_repo_removal && !repo.missing {
+                        self.dialog = Dialog::ConfirmRemoveRepo {
+                            repo_id: repo.id.clone(),
+                            name: repo.display_name().to_string(),
+                        };
+                        return;
+                    }
+                    self.store.repositories.retain(|r| r.id != id);
+                    if self.store.selected_repo_id.as_ref() == Some(&id) {
+                        self.store.selected_repo_id = self.store.repositories.first().map(|r| r.id.clone());
+                        self.reset_repo_scoped_state();
+                    }
+                    self.save_prefs();
+                    self.request_refresh();
                 }
-                self.save_prefs();
-                self.request_refresh();
+            }
+            ContextMenuAction::DiscardSelectedLines => {
+                if let (Some(p), Some(path)) = (repo_path, self.active_change_path.clone())
+                    && let Some(file) = self.status.files.iter().find(|f| f.path == path).cloned()
+                {
+                    let selection = file.selection.clone();
+                    self.send_bg(BgCommand::DiscardSelectedLines {
+                        repo_path: p,
+                        file,
+                        selection,
+                    });
+                }
+            }
+            ContextMenuAction::CheckoutPullRequest {
+                number,
+                head_ref,
+                head_sha,
+                head_repo_clone_url,
+            } => {
+                if let Some(p) = repo_path {
+                    self.foldout = Foldout::None;
+                    self.send_bg(BgCommand::CheckoutPullRequest {
+                        repo_path: p,
+                        number,
+                        head_ref,
+                        head_sha,
+                        head_repo_clone_url,
+                    });
+                }
             }
             ContextMenuAction::OpenWorktreeInEditor(path) => {
                 if let Some(ed) = self.selected_editor().cloned()

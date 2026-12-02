@@ -204,7 +204,7 @@ pub fn preview_merge(repo_path: &Path, source_branch: &str) -> Result<MergeTreeP
         }
         code => {
             return Err(GitError::CommandFailed {
-                args: args.iter().map(|arg| arg.to_string()).collect(),
+                args: git_exec::arg_list(&args),
                 code,
                 stderr: output.stderr,
             });
@@ -227,10 +227,28 @@ pub fn merge_branch(repo_path: &Path, source_branch: &str, squash: bool) -> Resu
     }
     args.push(source_branch);
     let output = git_exec::run_git_allow_fail(repo_path, &args, DEFAULT_TIMEOUT)?;
-    if output.exit_code == 0 {
-        return Ok(());
+    if output.exit_code != 0 {
+        return Err(git_failure(repo_path, &args, &output));
     }
-    Err(git_failure(repo_path, &args, &output))
+    if squash {
+        // `--squash` only stages the merged changes, and an already up-to-date branch stages
+        // nothing, so commit only when the merge actually staged something.
+        let staged = git_exec::run_git_allow_fail(
+            repo_path,
+            &["diff", "--cached", "--quiet"],
+            DEFAULT_TIMEOUT,
+        )?;
+        if staged.exit_code != 0 {
+            git_exec::run_git_with_stdin_env(
+                repo_path,
+                &["commit", "--no-edit"],
+                None,
+                &[("GIT_EDITOR", "true")],
+                DEFAULT_TIMEOUT,
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// Rebase current branch onto `base_branch`.
@@ -284,6 +302,11 @@ pub fn abort_operation(repo_path: &Path, op: &crate::model::RepoOperationState) 
 
 /// Resolve a conflicted file by taking `ours` or `theirs` and staging it.
 pub fn resolve_conflict_side(repo_path: &Path, rel_path: &str, use_theirs: bool) -> Result<()> {
+    // A side that deleted the file has no blob to check out; honoring it removes the path.
+    if chosen_side_deleted(repo_path, rel_path, use_theirs)? {
+        git_exec::run_git(repo_path, &["rm", "--", rel_path], DEFAULT_TIMEOUT)?;
+        return Ok(());
+    }
     let side = if use_theirs { "--theirs" } else { "--ours" };
     git_exec::run_git(
         repo_path,
@@ -536,7 +559,7 @@ fn git_failure(repo_path: &Path, args: &[&str], output: &GitOutput) -> GitError 
     let files = conflicted_files(repo_path);
     if files.is_empty() {
         return GitError::CommandFailed {
-            args: args.iter().map(|arg| arg.to_string()).collect(),
+            args: git_exec::arg_list(args),
             code: output.exit_code,
             stderr: output.stderr.clone(),
         };
@@ -574,4 +597,69 @@ fn paths_match(a: &Path, b: &Path) -> bool {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
     }
+}
+
+/// Check out a GitHub Pull Request branch (handling fork PRs by fetching refs/pull/<n>/head into pr/<n>).
+pub fn checkout_pull_request(
+    repo_path: &Path,
+    number: u64,
+    head_ref: &str,
+    head_sha: &str,
+    head_repo_clone_url: Option<&str>,
+) -> Result<()> {
+    // A head branch from this repository is already local, so switch to it as it stands.
+    if head_repo_clone_url.is_none() && local_branch_sha(repo_path, head_ref)?.is_some() {
+        git_exec::run_git(repo_path, &["checkout", head_ref], DEFAULT_TIMEOUT)?;
+        return Ok(());
+    }
+
+    let branch = format!("pr/{number}");
+    let branch_ref = format!("refs/heads/{branch}");
+    // Skip the network when an earlier checkout already left the PR branch at this head.
+    if local_branch_sha(repo_path, &branch)?.as_deref() != Some(head_sha) {
+        // refs/pull is advertised only by the base repository; a fork is fetched by branch name.
+        let (remote, source) = match head_repo_clone_url {
+            Some(url) => (url, format!("refs/heads/{head_ref}")),
+            None => ("origin", format!("refs/pull/{number}/head")),
+        };
+        let refspec = format!("{source}:{branch_ref}");
+        git_exec::run_git(repo_path, &["fetch", remote, &refspec], NETWORK_TIMEOUT)?;
+    }
+    git_exec::run_git(repo_path, &["checkout", &branch], DEFAULT_TIMEOUT)?;
+    Ok(())
+}
+
+/// Tip SHA of a local branch, or `None` when the branch does not exist.
+fn local_branch_sha(repo_path: &Path, branch: &str) -> Result<Option<String>> {
+    let refname = format!("refs/heads/{branch}");
+    let output = git_exec::run_git_allow_fail(
+        repo_path,
+        &["rev-parse", "--verify", "--quiet", &refname],
+        DEFAULT_TIMEOUT,
+    )?;
+    if output.exit_code != 0 {
+        return Ok(None);
+    }
+    let sha = output.stdout_str().trim().to_string();
+    Ok((!sha.is_empty()).then_some(sha))
+}
+
+/// Whether the side chosen for a conflict deleted the file, from its unmerged status code.
+fn chosen_side_deleted(repo_path: &Path, rel_path: &str, use_theirs: bool) -> Result<bool> {
+    let output = git_exec::run_git_allow_fail(
+        repo_path,
+        &["status", "--porcelain=v1", "-z", "--", rel_path],
+        DEFAULT_TIMEOUT,
+    )?;
+    if output.exit_code != 0 {
+        return Ok(false);
+    }
+    let record = output
+        .stdout
+        .split(|byte| *byte == 0)
+        .next()
+        .unwrap_or_default();
+    // Unmerged status has two columns, ours first and theirs second; `D` means that side deleted it.
+    let column = if use_theirs { 1 } else { 0 };
+    Ok(record.get(column) == Some(&b'D'))
 }

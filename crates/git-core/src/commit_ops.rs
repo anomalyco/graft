@@ -1,6 +1,7 @@
 //! Commit creation (with partial line staging, co-authors, amend), undo, revert, reset,
 //! checkout commit, cherry-pick, interactive squash/reorder, tags, discard, and stashing.
 
+use std::cmp::Reverse;
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -122,16 +123,15 @@ pub fn checkout_commit(repo_path: &Path, sha: &str) -> Result<()> {
 }
 
 /// Cherry-pick one or more commits onto `target_branch` (switches to target branch first if needed).
-pub fn cherry_pick_commits(
-    repo_path: &Path,
-    target_branch: &str,
-    shas_oldest_first: &[String],
-) -> Result<()> {
-    if shas_oldest_first.is_empty() {
+pub fn cherry_pick_commits(repo_path: &Path, target_branch: &str, shas: &[String]) -> Result<()> {
+    if shas.is_empty() {
         return Err(GitError::InvalidInput(
             "no commits selected to cherry-pick".into(),
         ));
     }
+
+    // The selection arrives in display order (newest first); apply oldest first.
+    let ordered = sort_oldest_first(repo_path, shas)?;
 
     let current = git_exec::run_git(
         repo_path,
@@ -146,8 +146,8 @@ pub fn cherry_pick_commits(
         )?;
     }
 
-    let mut args = vec!["cherry-pick"];
-    args.extend(shas_oldest_first.iter().map(String::as_str));
+    let mut args = vec!["cherry-pick", "--empty=keep", "-m", "1"];
+    args.extend(ordered.iter().map(String::as_str));
     let output = git_exec::run_git_allow_fail(repo_path, &args, git_exec::DEFAULT_TIMEOUT)?;
     ensure_success(repo_path, &args, output)
 }
@@ -167,14 +167,15 @@ pub fn squash_commits(
         ));
     }
 
-    let target = resolve_commit(repo_path, target_sha)?;
-    let sources = source_shas
-        .iter()
-        .map(|sha| resolve_commit(repo_path, sha))
-        .collect::<Result<Vec<_>>>()?;
-    let mut involved = Vec::with_capacity(sources.len() + 1);
-    involved.push(target.clone());
-    involved.extend(sources.iter().cloned());
+    let mut involved = vec![resolve_commit(repo_path, target_sha)?];
+    involved.extend(
+        source_shas
+            .iter()
+            .map(|sha| resolve_commit(repo_path, sha))
+            .collect::<Result<Vec<_>>>()?,
+    );
+    // The oldest involved commit is picked and every later one folds into it.
+    let involved = sort_oldest_first(repo_path, &involved)?;
     let base = rebase_base(repo_path, &involved)?;
 
     let mut temp = TempFiles::new();
@@ -190,9 +191,9 @@ pub fn squash_commits(
 set -e
 todo="$1"
 tmp="$todo.git-rune"
-awk -v target='__TARGET__' -v sources='__SOURCES__' '
+awk -v involved='__INVOLVED__' '
 BEGIN {
-    n = split(sources, list, " ");
+    n = split(involved, list, " ");
     for (i = 1; i <= n; i++) wanted[list[i]] = i;
 }
 {
@@ -200,27 +201,24 @@ BEGIN {
     action = $1;
     sha = $2;
     if (action ~ /^(pick|p|reword|r|edit|e|squash|s|fixup|f|drop|d)$/ && length(sha) > 0) {
-        if (index(sha, target) == 1 || index(target, sha) == 1) {
-            target_line = NR;
-        } else {
-            for (full in wanted) {
-                if (index(sha, full) == 1 || index(full, sha) == 1) {
-                    source_line[wanted[full]] = NR;
-                    skip[NR] = 1;
-                    break;
-                }
+        for (full in wanted) {
+            if (index(sha, full) == 1 || index(full, sha) == 1) {
+                involved_line[wanted[full]] = NR;
+                skip[NR] = 1;
+                break;
             }
         }
     }
 }
 END {
-    if (target_line == 0) exit 1;
-    for (j = 1; j <= n; j++) if (source_line[j] == 0) exit 1;
+    for (j = 1; j <= n; j++) if (involved_line[j] == 0) exit 1;
     for (i = 1; i <= NR; i++) {
-        if (i == target_line) {
-            print line[i];
-            for (j = 1; j <= n; j++) {
-                squashed = line[source_line[j]];
+        if (i == involved_line[1]) {
+            picked = line[i];
+            sub(/^[^ \t]+/, "pick", picked);
+            print picked;
+            for (j = 2; j <= n; j++) {
+                squashed = line[involved_line[j]];
                 sub(/^[^ \t]+/, "squash", squashed);
                 print squashed;
             }
@@ -233,8 +231,7 @@ END {
 ' "$todo" > "$tmp"
 mv "$tmp" "$todo"
 "#
-    .replace("__TARGET__", &target)
-    .replace("__SOURCES__", &sources.join(" "));
+    .replace("__INVOLVED__", &involved.join(" "));
     let sequence_path = temp.write("sequence-editor.sh", &sequence_script, true)?;
 
     let sequence_editor = shell_quote(&shell_path(&sequence_path));
@@ -392,12 +389,18 @@ pub fn discard_selected_lines(
 
 /// Discard ALL uncommitted changes (tracked + untracked) in the working tree.
 pub fn discard_all_changes(repo_path: &Path) -> Result<()> {
+    let status = crate::status::read_status(repo_path)?;
+    let untracked: Vec<FileChange> = status
+        .files
+        .into_iter()
+        .filter(|file| file.status == FileStatusKind::Untracked)
+        .collect();
+    discard_files(repo_path, &untracked, false)?;
     git_exec::run_git(
         repo_path,
         &["reset", "--hard", "HEAD"],
         git_exec::DEFAULT_TIMEOUT,
     )?;
-    git_exec::run_git(repo_path, &["clean", "-fd"], git_exec::DEFAULT_TIMEOUT)?;
     Ok(())
 }
 
@@ -616,8 +619,21 @@ fn stage_file_paths(repo_path: &Path, file: &FileChange) -> Result<()> {
 }
 
 fn stage_file_lines(repo_path: &Path, file: &FileChange) -> Result<()> {
+    let old_path = match (file.status, file.old_path.as_deref()) {
+        (FileStatusKind::Renamed, Some(old_path)) => Some(old_path),
+        _ => None,
+    };
+    // A rename has to be in the index before the diff is read, or git treats the
+    // new name as untracked and the diff loses the rename.
+    if let Some(old_path) = old_path {
+        prepare_renamed_index_entry(repo_path, old_path, &file.path)?;
+    }
     let file_diff = diff::read_working_tree_diff(repo_path, file, false, 3, true)?;
     let Some(patch) = diff::build_partial_patch(&file_diff, &file.selection, false) else {
+        if let Some(old_path) = old_path {
+            unstage_path(repo_path, old_path)?;
+            unstage_path(repo_path, &file.path)?;
+        }
         return Ok(());
     };
     let args = [
@@ -635,6 +651,34 @@ fn stage_file_lines(repo_path: &Path, file: &FileChange) -> Result<()> {
         git_exec::DEFAULT_TIMEOUT,
     )?;
     ensure_success(repo_path, &args, output)
+}
+
+/// Point the renamed path at the blob the old name had in HEAD so the partial
+/// patch, which is written against the new name, applies on top of it.
+fn prepare_renamed_index_entry(repo_path: &Path, old_path: &str, new_path: &str) -> Result<()> {
+    git_exec::run_git(
+        repo_path,
+        &["rm", "--cached", "--ignore-unmatch", "--", old_path],
+        git_exec::DEFAULT_TIMEOUT,
+    )?;
+    let output = git_exec::run_git(
+        repo_path,
+        &["ls-tree", "HEAD", "--", old_path],
+        git_exec::DEFAULT_TIMEOUT,
+    )?;
+    let stdout = output.stdout_str();
+    let mut fields = stdout.split_whitespace();
+    let (Some(mode), Some(_), Some(oid)) = (fields.next(), fields.next(), fields.next()) else {
+        return Err(GitError::InvalidInput(format!(
+            "renamed file {new_path} has no {old_path} entry in HEAD"
+        )));
+    };
+    git_exec::run_git(
+        repo_path,
+        &["update-index", "--add", "--cacheinfo", mode, oid, new_path],
+        git_exec::DEFAULT_TIMEOUT,
+    )?;
+    Ok(())
 }
 
 fn format_message(summary: &str, description: &str, co_authors: &[CoAuthor]) -> String {
@@ -669,6 +713,28 @@ fn resolve_commit(repo_path: &Path, sha: &str) -> Result<String> {
         git_exec::DEFAULT_TIMEOUT,
     )?;
     Ok(output.stdout_str().trim().to_string())
+}
+
+/// Commits ordered by their position in `git rev-list --topo-order HEAD`, oldest
+/// first. Commits that are not reachable from HEAD keep their relative order at the end.
+fn sort_oldest_first(repo_path: &Path, commits: &[String]) -> Result<Vec<String>> {
+    let output = git_exec::run_git(
+        repo_path,
+        &["rev-list", "--topo-order", "HEAD"],
+        git_exec::DEFAULT_TIMEOUT,
+    )?;
+    let history = output.stdout_str();
+    let mut sorted = commits.to_vec();
+    // rev-list lists newest first, so a later position is an older commit. Commits
+    // that are not reachable from HEAD sort last in their relative order.
+    sorted.sort_by_key(|commit| {
+        let position = history
+            .lines()
+            .position(|line| line == commit.as_str())
+            .unwrap_or(0);
+        Reverse(position)
+    });
+    Ok(sorted)
 }
 
 /// Parent of the oldest commit in `commits`, or `None` when it is a root commit.
@@ -931,8 +997,6 @@ fn stash_marker_branch(subject: &str) -> Option<&str> {
     (!branch.is_empty()).then_some(branch)
 }
 
-/// Remote tag names keyed by object id. An unreachable remote counts as nothing pushed so
-/// that listing tags still works offline.
 struct TempFiles {
     paths: Vec<PathBuf>,
 }

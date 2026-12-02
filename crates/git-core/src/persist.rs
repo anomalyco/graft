@@ -41,8 +41,22 @@ pub fn save_store(store: &PersistedStore) -> Result<()> {
     std::fs::create_dir_all(&dir)?;
 
     let tmp_path = dir.join("store.json.tmp");
+    let store_path = dir.join("store.json");
     std::fs::write(&tmp_path, serde_json::to_string_pretty(store)?)?;
-    std::fs::rename(&tmp_path, dir.join("store.json"))?;
+    #[cfg(unix)]
+    {
+        // The store holds account tokens, so keep it private before it becomes the live file.
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(windows)]
+    {
+        // Windows cannot rename over an existing file, so drop the old store first.
+        if store_path.exists() {
+            std::fs::remove_file(&store_path)?;
+        }
+    }
+    std::fs::rename(&tmp_path, &store_path)?;
 
     Ok(())
 }

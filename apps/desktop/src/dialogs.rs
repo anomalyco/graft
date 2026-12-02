@@ -5,8 +5,8 @@ use std::path::{Path, PathBuf};
 
 use git_core::*;
 use rune::{
-    Align, Color, Cursor, El, Icon, ScrollSpec, TextEdit, Transition, col, el, icon, row, text,
-    text_input,
+    Align, Color, Cursor, El, FileDialogOptions, Icon, ScrollSpec, Side, TextEdit, Transition, col,
+    el, icon, row, text, text_input,
 };
 
 use crate::icons;
@@ -131,6 +131,59 @@ fn form_field(t: &GitTheme, label: &str, control: El) -> El {
         .gap(5.0)
         .child(text(label).font(FONT_UI_SEMIBOLD).color(t.text))
         .child(control)
+}
+
+/// A path field with GitHub Desktop's Choose… button beside it, which fills the field from the
+/// native folder picker.
+fn path_field(
+    t: &GitTheme,
+    label: &str,
+    key: &str,
+    edit: &TextEdit,
+    placeholder: impl Into<String>,
+    start: PathBuf,
+    access: fn(&mut AppState) -> &mut TextEdit,
+) -> El {
+    form_field(
+        t,
+        label,
+        row()
+            .w_full()
+            .gap(8.0)
+            .center_y()
+            .child(
+                theme::input_box(t, key, edit, placeholder, access)
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(theme::secondary_button(
+                t,
+                format!("{key}-choose"),
+                "Choose…",
+                true,
+                move |s: &mut AppState, tx: &mut rune::Tx| {
+                    let typed = access(s).text.trim().to_string();
+                    let directory = if typed.is_empty() {
+                        start.clone()
+                    } else {
+                        PathBuf::from(typed)
+                    };
+                    tx.open_folder(
+                        FileDialogOptions {
+                            directory: Some(directory),
+                            ..Default::default()
+                        },
+                        move |s: &mut AppState, result, _| match result {
+                            Ok(Some(path)) => {
+                                access(s).replace_text(path.to_string_lossy().to_string())
+                            }
+                            Ok(None) => {}
+                            Err(err) => tracing::warn!(%err, "failed to choose folder"),
+                        },
+                    );
+                },
+            )),
+    )
 }
 
 fn hint_text(t: &GitTheme, body: impl Into<String>) -> El {
@@ -488,6 +541,15 @@ fn repo_name_from_url(url: &str) -> String {
     }
 }
 
+/// Host of a clone URL's remote, for `https://host/…`, `ssh://git@host/…` and `git@host:…`.
+fn clone_url_host(url: &str) -> Option<&str> {
+    let rest = url.trim();
+    let rest = rest.split_once("://").map_or(rest, |(_, rest)| rest);
+    let authority = rest.split('/').next()?;
+    let host = authority.rsplit('@').next()?.split(':').next()?;
+    (!host.is_empty()).then_some(host)
+}
+
 fn commit_label(s: &AppState, sha: &str) -> String {
     s.commits
         .iter()
@@ -658,11 +720,16 @@ pub fn dialog_overlay(s: &AppState, t: &GitTheme) -> Option<El> {
             shas,
             target_branch,
         } => cherry_pick(s, t, shas, target_branch.as_deref()),
-        Dialog::CreateWorktree { create_new_branch } => create_worktree(s, t, *create_new_branch),
+        Dialog::CreateWorktree {
+            repo_id,
+            create_new_branch,
+        } => create_worktree(s, t, repo_id.as_ref(), *create_new_branch),
         Dialog::RenameWorktree { old_path, old_name } => rename_worktree(s, t, old_path, old_name),
         Dialog::DeleteWorktree { path, name, force } => delete_worktree(t, path, name, *force),
         Dialog::CreateTag { target_sha } => create_tag(s, t, target_sha),
         Dialog::DiscardChanges { paths, discard_all } => discard_changes(s, t, paths, *discard_all),
+        Dialog::ConfirmRemoveRepo { repo_id, name } => confirm_remove_repo(t, repo_id, name),
+        Dialog::ConfirmDiscardStash { index, branch } => confirm_discard_stash(t, *index, branch),
         Dialog::ForcePushConfirm { branch } => force_push_confirm(t, branch),
         Dialog::ResetConfirm {
             sha,
@@ -726,16 +793,14 @@ fn clone_repository(s: &AppState, t: &GitTheme, tab: CloneTab, selected_url: Opt
                     |s: &mut AppState| &mut s.modal_field_1,
                 ),
             ))
-            .child(form_field(
+            .child(path_field(
                 t,
                 "Local path",
-                theme::input_box(
-                    t,
-                    "clone-path",
-                    &s.modal_field_2,
-                    s.store.prefs.clone_base_dir.to_string_lossy(),
-                    |s: &mut AppState| &mut s.modal_field_2,
-                ),
+                "clone-path",
+                &s.modal_field_2,
+                s.store.prefs.clone_base_dir.to_string_lossy(),
+                s.store.prefs.clone_base_dir.clone(),
+                |s: &mut AppState| &mut s.modal_field_2,
             ));
     } else {
         let filter = s.clone_filter.text.trim().to_lowercase();
@@ -825,16 +890,14 @@ fn clone_repository(s: &AppState, t: &GitTheme, tab: CloneTab, selected_url: Opt
                 |s: &mut AppState| &mut s.clone_filter,
             ))
             .child(list)
-            .child(form_field(
+            .child(path_field(
                 t,
                 "Local path",
-                theme::input_box(
-                    t,
-                    "clone-path",
-                    &s.modal_field_2,
-                    s.store.prefs.clone_base_dir.to_string_lossy(),
-                    |s: &mut AppState| &mut s.modal_field_2,
-                ),
+                "clone-path",
+                &s.modal_field_2,
+                s.store.prefs.clone_base_dir.to_string_lossy(),
+                s.store.prefs.clone_base_dir.clone(),
+                |s: &mut AppState| &mut s.modal_field_2,
             ));
     }
 
@@ -859,10 +922,14 @@ fn clone_repository(s: &AppState, t: &GitTheme, tab: CloneTab, selected_url: Opt
                         if destination == s.store.prefs.clone_base_dir {
                             destination = destination.join(repo_name_from_url(&url));
                         }
+                        let enterprise_host = clone_url_host(&url).filter(|host| {
+                            !host.eq_ignore_ascii_case("github.com")
+                                && !host.eq_ignore_ascii_case("www.github.com")
+                        });
                         let token = s
-                            .active_account()
+                            .account_for_host(enterprise_host)
                             .map(|a| a.token.clone())
-                            .filter(|t| !t.is_empty());
+                            .filter(|token| !token.is_empty());
                         s.send_bg(BgCommand::CloneRepo {
                             url: url.clone(),
                             destination,
@@ -954,16 +1021,14 @@ fn create_repository(
                 |s: &mut AppState| &mut s.modal_field_2,
             ),
         ))
-        .child(form_field(
+        .child(path_field(
             t,
             "Local path",
-            theme::input_box(
-                t,
-                "create-path",
-                &s.modal_field_3,
-                s.store.prefs.clone_base_dir.to_string_lossy(),
-                |s: &mut AppState| &mut s.modal_field_3,
-            ),
+            "create-path",
+            &s.modal_field_3,
+            s.store.prefs.clone_base_dir.to_string_lossy(),
+            s.store.prefs.clone_base_dir.clone(),
+            |s: &mut AppState| &mut s.modal_field_3,
         ))
         .child(checkbox_row(
             t,
@@ -1056,16 +1121,14 @@ fn add_local_repository(s: &AppState, t: &GitTheme) -> El {
             t,
             "Add a Git repository from your local file system.",
         ))
-        .child(form_field(
+        .child(path_field(
             t,
             "Local path",
-            theme::input_box(
-                t,
-                "add-local-path",
-                &s.modal_field_1,
-                "/path/to/repository",
-                |s: &mut AppState| &mut s.modal_field_1,
-            ),
+            "add-local-path",
+            &s.modal_field_1,
+            "/path/to/repository",
+            s.store.prefs.clone_base_dir.clone(),
+            |s: &mut AppState| &mut s.modal_field_1,
         ))
         .child(hint_text(
             t,
@@ -1266,11 +1329,16 @@ fn create_branch(
     }
 
     let start_point = from_commit.map(str::to_string).or_else(|| {
-        Some(if use_default_branch {
-            default_branch.clone()
+        let branch = if use_default_branch {
+            &default_branch
         } else {
-            current.clone()
-        })
+            &current
+        };
+        let exists = s
+            .branches
+            .iter()
+            .any(|b| b.kind == BranchKind::Local && &b.name == branch);
+        (!s.status.is_detached && !s.status.is_unborn && exists).then(|| branch.clone())
     });
     let enabled = !preview.is_empty();
 
@@ -1398,7 +1466,7 @@ fn delete_branch(t: &GitTheme, branch_name: &str, delete_remote: bool) -> El {
                             s.send_bg(BgCommand::DeleteBranch {
                                 repo_path,
                                 name: branch.clone(),
-                                force: false,
+                                force: true,
                                 delete_remote,
                             });
                         }
@@ -1679,7 +1747,8 @@ fn merge_conflicts(s: &AppState, t: &GitTheme) -> El {
     let conflicts = operation_conflicts(s);
     let op = s.status.operation.clone();
     let has_op = !matches!(op, RepoOperationState::None);
-    let subtitle = if conflicts.is_empty() {
+    let all_resolved = conflicts.iter().all(|f| f.conflict_markers == 0);
+    let subtitle = if all_resolved {
         "All conflicts are resolved. Continue the operation.".to_string()
     } else {
         format!(
@@ -1740,7 +1809,13 @@ fn merge_conflicts(s: &AppState, t: &GitTheme) -> El {
                                 .min_w(0.0)
                                 .truncate(),
                         )
-                        .child(
+                        .child(if conflict.conflict_markers == 0 {
+                            row()
+                                .gap(4.0)
+                                .center_y()
+                                .child(icon(&icons::CHECK, 12.0).color(t.success))
+                                .child(text("Resolved").font(FONT_SM_SEMIBOLD).color(t.success))
+                        } else {
                             text(format!(
                                 "{} marker{}",
                                 conflict.conflict_markers,
@@ -1751,8 +1826,8 @@ fn merge_conflicts(s: &AppState, t: &GitTheme) -> El {
                                 }
                             ))
                             .font(FONT_SM_NUM)
-                            .color(t.text_muted),
-                        ),
+                            .color(t.text_muted)
+                        }),
                 )
                 .child(
                     row()
@@ -1840,7 +1915,7 @@ fn merge_conflicts(s: &AppState, t: &GitTheme) -> El {
                     t,
                     "conflicts-continue",
                     "Continue",
-                    has_op && conflicts.is_empty(),
+                    has_op && all_resolved,
                     move |s: &mut AppState, _| {
                         if let Some(repo_path) = s.active_repo_path() {
                             s.send_bg(BgCommand::ContinueOp {
@@ -2143,15 +2218,30 @@ fn cherry_pick(s: &AppState, t: &GitTheme, shas: &[String], target_branch: Optio
         )
 }
 
-fn create_worktree(s: &AppState, t: &GitTheme, create_new_branch: bool) -> El {
-    let repo_name = s
-        .selected_repo()
-        .map(|r| r.name.clone())
-        .unwrap_or_default();
+fn create_worktree(
+    s: &AppState,
+    t: &GitTheme,
+    repo_id: Option<&RepoId>,
+    create_new_branch: bool,
+) -> El {
+    let repo = repo_id
+        .and_then(|id| s.store.repositories.iter().find(|r| &r.id == id))
+        .or_else(|| s.selected_repo());
+    let repo_name = repo.map(|r| r.name.clone()).unwrap_or_default();
+    let repo_path = repo.map(|r| r.path.clone());
+    let selected_repo = match repo_id {
+        Some(id) => s.store.selected_repo_id.as_ref() == Some(id),
+        None => true,
+    };
     let current = s.current_branch_name().to_string();
     let new_toggle = move |s: &mut AppState| {
-        if let Dialog::CreateWorktree { create_new_branch } = s.dialog.clone() {
+        if let Dialog::CreateWorktree {
+            repo_id,
+            create_new_branch,
+        } = s.dialog.clone()
+        {
             s.dialog = Dialog::CreateWorktree {
+                repo_id,
                 create_new_branch: !create_new_branch,
             };
         }
@@ -2162,8 +2252,8 @@ fn create_worktree(s: &AppState, t: &GitTheme, create_new_branch: bool) -> El {
     } else {
         s.modal_field_1.text.trim().to_string()
     };
-    let path_placeholder = s
-        .active_repo_path()
+    let path_placeholder = repo_path
+        .as_ref()
         .and_then(|p| {
             p.parent()
                 .map(|parent| parent.join(format!("{repo_name}-{folder}")))
@@ -2208,7 +2298,7 @@ fn create_worktree(s: &AppState, t: &GitTheme, create_new_branch: bool) -> El {
                     t,
                     "worktree-start",
                     &s.modal_field_2,
-                    current.as_str(),
+                    if selected_repo { current.as_str() } else { "" },
                     |s: &mut AppState| &mut s.modal_field_2,
                 ),
             ));
@@ -2248,13 +2338,9 @@ fn create_worktree(s: &AppState, t: &GitTheme, create_new_branch: bool) -> El {
                     "Create Worktree",
                     !branch_name.is_empty(),
                     move |s: &mut AppState, _| {
-                        let Some(repo_path) = s.active_repo_path() else {
+                        let Some(repo_path) = repo_path.clone() else {
                             return;
                         };
-                        let repo_name = s
-                            .selected_repo()
-                            .map(|r| r.name.clone())
-                            .unwrap_or_default();
                         let branch = if create_new_branch {
                             s.modal_field_1.text.trim().to_string()
                         } else {
@@ -2285,10 +2371,12 @@ fn create_worktree(s: &AppState, t: &GitTheme, create_new_branch: bool) -> El {
                         };
                         let start_point = if create_new_branch {
                             let typed = s.modal_field_2.text.trim().to_string();
-                            if typed.is_empty() {
+                            if !typed.is_empty() {
+                                Some(typed)
+                            } else if selected_repo {
                                 s.status.current_branch.clone()
                             } else {
-                                Some(typed)
+                                None
                             }
                         } else {
                             None
@@ -2565,9 +2653,105 @@ fn discard_changes(s: &AppState, t: &GitTheme, paths: &[String], discard_all: bo
                             s.send_bg(BgCommand::DiscardFiles {
                                 repo_path,
                                 files,
-                                permanently: true,
+                                permanently: false,
                             });
                         }
+                        s.dialog = Dialog::None;
+                    },
+                )),
+        )
+}
+
+fn confirm_remove_repo(t: &GitTheme, repo_id: &RepoId, name: &str) -> El {
+    let subtitle = format!("Remove the repository {name} from GitHub Runetop?");
+    let body = dialog_body()
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .items_start()
+                .child(
+                    row()
+                        .size(32.0, 32.0)
+                        .center()
+                        .radius(RADIUS)
+                        .fill(t.danger_bg)
+                        .child(icon(&icons::TRASH, 16.0).color(t.danger)),
+                )
+                .child(dialog_subtitle(t, subtitle.as_str()).grow(1.0).min_w(0.0)),
+        )
+        .child(hint_text(
+            t,
+            "The repository's files stay on your disk, and you can add it again at any time.",
+        ));
+    let id = repo_id.clone();
+
+    dialog_card(t, "dialog-remove-repo", "Remove repository", 480.0)
+        .child(body)
+        .child(
+            dialog_footer(t)
+                .child(cancel_button(t))
+                .child(theme::danger_button(
+                    t,
+                    "remove-repo-confirm",
+                    "Remove Repository",
+                    true,
+                    move |s: &mut AppState, _| {
+                        s.store.repositories.retain(|r| r.id != id);
+                        if s.store.selected_repo_id.as_ref() == Some(&id) {
+                            s.store.selected_repo_id =
+                                s.store.repositories.first().map(|r| r.id.clone());
+                            s.active_worktree_path = None;
+                            s.reset_repo_scoped_state();
+                        }
+                        s.save_prefs();
+                        s.request_refresh();
+                        s.dialog = Dialog::None;
+                    },
+                )),
+        )
+}
+
+fn confirm_discard_stash(t: &GitTheme, index: usize, branch: &str) -> El {
+    let subtitle = format!("Discard the stashed changes on {branch}?");
+    let body = dialog_body()
+        .child(
+            row()
+                .w_full()
+                .gap(12.0)
+                .items_start()
+                .child(
+                    row()
+                        .size(32.0, 32.0)
+                        .center()
+                        .radius(RADIUS)
+                        .fill(t.danger_bg)
+                        .child(icon(&icons::TRASH, 16.0).color(t.danger)),
+                )
+                .child(dialog_subtitle(t, subtitle.as_str()).grow(1.0).min_w(0.0)),
+        )
+        .child(
+            text("This cannot be undone.")
+                .font(FONT_UI_MEDIUM)
+                .color(t.danger),
+        );
+
+    dialog_card(t, "dialog-discard-stash", "Discard stash", 480.0)
+        .child(body)
+        .child(
+            dialog_footer(t)
+                .child(cancel_button(t))
+                .child(theme::danger_button(
+                    t,
+                    "discard-stash-confirm",
+                    "Discard Stash",
+                    true,
+                    move |s: &mut AppState, _| {
+                        let Some(repo_path) = s.active_repo_path() else {
+                            return;
+                        };
+                        s.stash_in_flight = true;
+                        s.send_bg(BgCommand::DropStash { repo_path, index });
                         s.dialog = Dialog::None;
                     },
                 )),
@@ -3465,6 +3649,7 @@ fn account_card(t: &GitTheme, account: &GitAccount) -> El {
         .trim_start_matches("api.")
         .trim_end_matches("/api/v3")
         .to_string();
+    let id = account.id.clone();
     row()
         .key(format!("account-{}", account.login))
         .w_full()
@@ -3516,6 +3701,16 @@ fn account_card(t: &GitTheme, account: &GitAccount) -> El {
                     .color(t.success),
                 ),
         )
+        .child(theme::secondary_button(
+            t,
+            format!("account-sign-out-{}", account.login),
+            "Sign out",
+            true,
+            move |s: &mut AppState, _| {
+                s.store.accounts.retain(|a| a.id != id);
+                s.save_prefs();
+            },
+        ))
 }
 
 /// A masked single-line field for tokens, in the same Rune frame as theme::input_box.
@@ -3607,7 +3802,8 @@ fn theme_card(t: &GitTheme, label: &str, target: ThemePreference, current: Theme
         .min_w(0.0)
         .gap(8.0)
         .cursor(Cursor::Pointer)
-        .on_press(move |s: &mut AppState| {
+        .on_press_tx(move |s: &mut AppState, tx: &mut rune::Tx| {
+            tx.color_motion(rune::Spring::NONE);
             s.store.prefs.theme = target;
             s.save_prefs();
         })
@@ -3945,6 +4141,17 @@ const SHORTCUTS: &[(&str, &str)] = &[
     ("Close dialog", "Esc"),
 ];
 
+/// Shortcut glyphs for this platform: Command on macOS, Ctrl+ on Windows and Linux.
+fn shortcut_keys(keys: &str) -> String {
+    if cfg!(target_os = "macos") {
+        keys.to_string()
+    } else {
+        keys.replace('⌘', "Ctrl+")
+            .replace('⇧', "Shift+")
+            .replace('⌃', "Ctrl+")
+    }
+}
+
 fn keyboard_shortcuts(t: &GitTheme) -> El {
     let split = SHORTCUTS.len().div_ceil(2);
     let column = |items: &[(&str, &str)], side: &str| -> El {
@@ -3965,7 +4172,7 @@ fn keyboard_shortcuts(t: &GitTheme) -> El {
                             .min_w(0.0)
                             .truncate(),
                     )
-                    .child(theme::kbd(t, *keys)),
+                    .child(theme::kbd(t, shortcut_keys(keys))),
             );
         }
         list
@@ -4023,14 +4230,17 @@ fn about(t: &GitTheme) -> El {
         .child(dialog_footer(t).child(close_button(t)))
 }
 
-/// In-window context menu, opened at the pointer and dismissed from anywhere outside.
+/// In-window context menu, opened at the pointer and dismissed from anywhere outside. It hangs
+/// from a zero-size anchor at the pointer, so Rune flips it above the pointer near the window's
+/// bottom edge and keeps it inside the window on both axes.
 pub fn context_menu_overlay(s: &AppState, t: &GitTheme) -> Option<El> {
     let menu = s.context_menu.as_ref()?;
+    let anchor = "context-menu-anchor";
     let mut panel = col()
         .key("context-menu")
         .role("menu")
         .modal(true, |s: &mut AppState| s.context_menu = None)
-        .absolute(menu.x, menu.y)
+        .anchored_fit(anchor, Side::Bottom, Align::Start, 0.0)
         .min_w(220.0)
         .max_w(320.0)
         .padding(4.0)
@@ -4092,7 +4302,20 @@ pub fn context_menu_overlay(s: &AppState, t: &GitTheme) -> Option<El> {
             }
         }
     }
-    Some(panel)
+    Some(
+        el().key("context-menu-layer")
+            .absolute(0.0, 0.0)
+            .w_full()
+            .h_full()
+            .child(
+                el().key(anchor)
+                    .absolute(menu.x, menu.y)
+                    .size(0.0, 0.0)
+                    .unmirrored()
+                    .a11y_hidden(),
+            )
+            .child(panel),
+    )
 }
 
 /// Bottom-right stack of flat toasts, each counting down with a hairline progress bar.

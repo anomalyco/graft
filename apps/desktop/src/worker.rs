@@ -1,6 +1,7 @@
 //! Background Git & GitHub worker thread + debounced filesystem watcher (`notify`).
 //! Keeps all I/O completely off the Rune 120 Hz render thread.
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -9,7 +10,7 @@ use git_core::*;
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use rune::{Tx, Waker};
 
-use crate::state::{AppState, Banner, BgCommand, BgEvent};
+use crate::state::{AppState, Banner, BgCommand, BgEvent, Foldout};
 
 /// Quiet period a burst of filesystem changes must reach before the UI is told to refresh.
 const FS_DEBOUNCE: Duration = Duration::from_millis(400);
@@ -80,6 +81,7 @@ pub fn apply_event(s: &mut AppState, ev: BgEvent, tx: &mut Tx) -> bool {
                 s.send_bg(BgCommand::DiscoverGitHubAccount);
             }
             s.request_refresh();
+            s.request_github_metadata();
             true
         }
         BgEvent::RepoRefreshed {
@@ -97,14 +99,15 @@ pub fn apply_event(s: &mut AppState, ev: BgEvent, tx: &mut Tx) -> bool {
                 return false;
             }
             // Line selections belong to file paths, so they survive the snapshot swap.
+            let selections: HashMap<String, LineSelection> = s
+                .status
+                .files
+                .iter()
+                .map(|file| (file.path.clone(), file.selection.clone()))
+                .collect();
             for file in &mut status.files {
-                if let Some(previous) = s
-                    .status
-                    .files
-                    .iter()
-                    .find(|previous| previous.path == file.path)
-                {
-                    file.selection = previous.selection.clone();
+                if let Some(selection) = selections.get(&file.path) {
+                    file.selection = selection.clone();
                 }
             }
             s.status = status;
@@ -115,6 +118,18 @@ pub fn apply_event(s: &mut AppState, ev: BgEvent, tx: &mut Tx) -> bool {
             s.repo_gitignore_cache = gitignore;
             s.repo_user_name_cache = repo_user_name;
             s.repo_user_email_cache = repo_user_email;
+            s.diff_revision = s.diff_revision.wrapping_add(1);
+            s.undo_in_flight = false;
+            s.stash_in_flight = false;
+            if s.foldout == Foldout::Worktrees && s.worktrees.len() <= 1 {
+                s.foldout = Foldout::None;
+            }
+            // A refresh can be the first thing to notice the selected worktree was removed.
+            if let Some(active) = s.active_worktree_path.clone()
+                && !s.worktrees.iter().any(|worktree| worktree.path == active)
+            {
+                s.active_worktree_path = None;
+            }
             cache_repo_state(s, &repo_path);
             sync_operation_banner(s, tx);
             if s.undo_commit
@@ -132,6 +147,7 @@ pub fn apply_event(s: &mut AppState, ev: BgEvent, tx: &mut Tx) -> bool {
                 return false;
             }
             s.active_diff = Some(diff);
+            s.diff_revision = s.diff_revision.wrapping_add(1);
             true
         }
         BgEvent::CommitDetailsLoaded { details } => {
@@ -166,6 +182,7 @@ pub fn apply_event(s: &mut AppState, ev: BgEvent, tx: &mut Tx) -> bool {
                 return false;
             }
             s.commit_file_diff = Some(diff);
+            s.diff_revision = s.diff_revision.wrapping_add(1);
             true
         }
         BgEvent::StashFileDiffLoaded { path, diff } => {
@@ -173,6 +190,7 @@ pub fn apply_event(s: &mut AppState, ev: BgEvent, tx: &mut Tx) -> bool {
                 return false;
             }
             s.active_diff = Some(diff);
+            s.diff_revision = s.diff_revision.wrapping_add(1);
             true
         }
         BgEvent::MoreCommitsLoaded { commits } => {
@@ -277,6 +295,8 @@ pub fn apply_event(s: &mut AppState, ev: BgEvent, tx: &mut Tx) -> bool {
             true
         }
         BgEvent::ActionSucceeded { message, refresh } => {
+            s.undo_in_flight = false;
+            s.stash_in_flight = false;
             if !message.is_empty() {
                 s.push_toast(message.clone(), false);
                 tx.animated();
@@ -296,6 +316,8 @@ pub fn apply_event(s: &mut AppState, ev: BgEvent, tx: &mut Tx) -> bool {
             message,
             push_rejected,
         } => {
+            s.undo_in_flight = false;
+            s.stash_in_flight = false;
             if push_rejected {
                 let branch = s.current_branch_name().to_string();
                 s.banner = Banner::PushRejected { branch };
@@ -491,7 +513,7 @@ fn request_working_diff(s: &AppState, path: &str) {
         file,
         hide_whitespace: s.store.prefs.hide_whitespace_changes,
         context_lines: s.diff_context_lines,
-        force_large: false,
+        force_large: s.force_large_paths.contains(path),
     });
 }
 
@@ -840,7 +862,9 @@ fn run_command(
             );
         }
         BgCommand::ContinueOp { repo_path, op } => {
-            report(events, branch_ops::continue_operation(&repo_path, &op), "");
+            let result = stage_resolved_conflicts(&repo_path)
+                .and_then(|()| branch_ops::continue_operation(&repo_path, &op));
+            report(events, result, "");
         }
         BgCommand::AbortOp { repo_path, op } => {
             report(events, branch_ops::abort_operation(&repo_path, &op), "");
@@ -867,11 +891,41 @@ fn run_command(
                 "Discarded changes",
             );
         }
+        BgCommand::DiscardSelectedLines {
+            repo_path,
+            file,
+            selection,
+        } => {
+            report(
+                events,
+                commit_ops::discard_selected_lines(&repo_path, &file, &selection),
+                "Discarded selected lines",
+            );
+        }
         BgCommand::DiscardAll { repo_path } => {
             report(
                 events,
                 commit_ops::discard_all_changes(&repo_path),
                 "Discarded all changes",
+            );
+        }
+        BgCommand::CheckoutPullRequest {
+            repo_path,
+            number,
+            head_ref,
+            head_sha,
+            head_repo_clone_url,
+        } => {
+            report(
+                events,
+                branch_ops::checkout_pull_request(
+                    &repo_path,
+                    number,
+                    &head_ref,
+                    &head_sha,
+                    head_repo_clone_url.as_deref(),
+                ),
+                "Checked out pull request",
             );
         }
         BgCommand::IgnorePattern { repo_path, pattern } => {
@@ -956,9 +1010,10 @@ fn run_command(
             old_path,
             new_name,
         } => {
+            let run_path = worktree_command_path(&repo_path, &old_path);
             report(
                 events,
-                branch_ops::rename_worktree(&repo_path, &old_path, &new_name),
+                branch_ops::rename_worktree(&run_path, &old_path, &new_name),
                 "Renamed worktree",
             );
         }
@@ -967,9 +1022,10 @@ fn run_command(
             path,
             force,
         } => {
+            let run_path = worktree_command_path(&repo_path, &path);
             report(
                 events,
-                branch_ops::delete_worktree(&repo_path, &path, force),
+                branch_ops::delete_worktree(&run_path, &path, force),
                 "Removed worktree",
             );
         }
@@ -1102,10 +1158,12 @@ fn run_command(
             account,
             owner,
             repo,
-        } => match github::list_pull_requests(&account, &owner, &repo) {
-            Ok(pulls) => events.send(BgEvent::PullRequestsLoaded(pulls)),
-            Err(err) => events.send(failure(&err)),
-        },
+        } => {
+            // Metadata refreshes run in the background; a failure must not toast over the user.
+            if let Ok(pulls) = github::list_pull_requests(&account, &owner, &repo) {
+                events.send(BgEvent::PullRequestsLoaded(pulls));
+            }
+        }
         BgCommand::FetchCheckRuns {
             account,
             owner,
@@ -1132,10 +1190,11 @@ fn run_command(
             account,
             owner,
             repo,
-        } => match github::fetch_autocomplete_items(&account, &owner, &repo) {
-            Ok(items) => events.send(BgEvent::AutocompleteLoaded(items)),
-            Err(err) => events.send(failure(&err)),
-        },
+        } => {
+            if let Ok(items) = github::fetch_autocomplete_items(&account, &owner, &repo) {
+                events.send(BgEvent::AutocompleteLoaded(items));
+            }
+        }
         BgCommand::WatchRepo { repo_path } => {
             let already_watching = watched
                 .as_ref()
@@ -1181,6 +1240,36 @@ fn save_repo_settings(
         git_exec::set_config(Some(repo_path), "user.email", user_email.trim())?;
     }
     Ok(())
+}
+
+/// Stage conflicted files already resolved in an editor; `--continue` refuses unstaged work.
+fn stage_resolved_conflicts(repo_path: &Path) -> Result<()> {
+    let status = status::read_status(repo_path)?;
+    for file in status
+        .files
+        .iter()
+        .filter(|file| file.status == FileStatusKind::Conflicted && file.conflict_markers == 0)
+    {
+        git_exec::run_git(
+            repo_path,
+            &["add", "--", &file.path],
+            git_exec::DEFAULT_TIMEOUT,
+        )?;
+    }
+    Ok(())
+}
+
+/// Directory a worktree delete or move runs from: the main worktree when it targets the checkout
+/// we are in, since git cannot remove or move the directory its own process runs in.
+fn worktree_command_path(repo_path: &Path, target: &Path) -> PathBuf {
+    if repo_path != target {
+        return repo_path.to_path_buf();
+    }
+    branch_ops::list_worktrees(repo_path)
+        .ok()
+        .and_then(|worktrees| worktrees.into_iter().find(|worktree| worktree.is_main))
+        .map(|worktree| worktree.path)
+        .unwrap_or_else(|| repo_path.to_path_buf())
 }
 
 /// Send the outcome of a command that only reports success or failure.

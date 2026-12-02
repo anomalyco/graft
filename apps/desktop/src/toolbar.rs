@@ -1,11 +1,13 @@
 //! Exact 50px GitHub Desktop top toolbar:
 //! Current Repository | Worktree (when present) | Current Branch + PR/CI | Fetch/Pull/Push/Publish,
-//! plus the app's quick actions and, off macOS, the window's own caption controls.
+//! plus the app's quick actions. The window's own controls live in the 28px titlebar strip above
+//! it (macOS traffic lights, Rune's Windows caption buttons) or in the native frame (Linux), so
+//! the toolbar starts flush at the window's left edge.
 
 use git_core::CheckStatus;
 use git_core::history::format_timestamp;
 use git_core::persist;
-use rune::{Color, Cursor, El, Icon, PointerPress, Tx, col, el, icon, row, text};
+use rune::{Cursor, El, Icon, PointerPress, Tx, col, el, icon, row, text};
 
 use crate::icons;
 use crate::state::{
@@ -19,34 +21,42 @@ use crate::theme::{
 
 /// Narrowest the repository segment gets before the sidebar divider stops lining up with it.
 const REPO_BUTTON_MIN_W: f32 = 120.0;
-/// GitHub Desktop's worktree dropdown, branch dropdown (230px default, widened to fit the PR
-/// badge) and push/pull button (230px) plus its 39px dropdown arrow.
-pub const WORKTREE_BUTTON_W: f32 = 200.0;
-pub const BRANCH_BUTTON_W: f32 = 280.0;
-const SYNC_BUTTON_W: f32 = 240.0;
-const SYNC_ARROW_W: f32 = 39.0;
+/// GitHub Desktop's worktree dropdown, branch dropdown (widened to fit the PR badge) and
+/// push/pull button plus its dropdown arrow, sized so the whole bar fits a 900px window.
+pub const WORKTREE_BUTTON_W: f32 = 185.0;
+pub const BRANCH_BUTTON_W: f32 = 240.0;
+const SYNC_BUTTON_W: f32 = 215.0;
+const SYNC_ARROW_W: f32 = 34.0;
 const ICON_BUTTON_SIZE: f32 = 30.0;
 
-/// Width of the repository segment: it ends exactly at the sidebar's right edge, so the
-/// sidebar divider runs straight up through the toolbar.
-pub fn repo_button_width(s: &AppState, inset: f32) -> f32 {
-    (s.sidebar_width - inset).max(REPO_BUTTON_MIN_W)
+/// Width of the repository segment: it starts flush at the window's left edge and ends exactly
+/// at the sidebar's right edge, so the sidebar divider runs straight up through the toolbar.
+/// The titlebar inset is ignored: the window's controls sit in the titlebar strip above.
+pub fn repo_button_width(s: &AppState, _inset: f32) -> f32 {
+    s.sidebar_width.max(REPO_BUTTON_MIN_W)
+}
+
+/// Whether the toolbar shows the worktree segment (a repository with linked worktrees).
+pub fn shows_worktrees(s: &AppState) -> bool {
+    s.worktrees.len() > 1
 }
 
 /// Left edge and width of the toolbar segment a foldout hangs from. The repository and worktree
-/// segments never shrink, so these stay exact at every window width.
+/// segments never shrink, so these stay exact at every window width. The worktree segment only
+/// exists with linked worktrees; without them its frame is empty.
 pub fn segment_frame(s: &AppState, inset: f32, foldout: Foldout) -> (f32, f32) {
     let repo_w = repo_button_width(s, inset);
-    let worktree_w = if s.worktrees.len() > 1 {
+    let worktree_w = if shows_worktrees(s) {
         WORKTREE_BUTTON_W
     } else {
         0.0
     };
     match foldout {
         Foldout::None => (0.0, 0.0),
-        Foldout::Repositories => (0.0, inset + repo_w),
-        Foldout::Worktrees => (inset + repo_w, WORKTREE_BUTTON_W),
-        Foldout::Branches => (inset + repo_w + worktree_w, BRANCH_BUTTON_W),
+        Foldout::Repositories => (0.0, repo_w),
+        Foldout::Worktrees if shows_worktrees(s) => (repo_w, WORKTREE_BUTTON_W),
+        Foldout::Worktrees => (0.0, 0.0),
+        Foldout::Branches => (repo_w + worktree_w, BRANCH_BUTTON_W),
     }
 }
 
@@ -109,6 +119,8 @@ impl SyncAction {
 }
 
 pub fn view(s: &AppState, t: &GitTheme, titlebar_inset: f32) -> El {
+    // The window's controls sit in the titlebar strip above the toolbar (or the native frame),
+    // so "Current repository" starts flush at x = 0 across the full sidebar width.
     let repo = s.selected_repo();
     let repo_active = s.foldout == Foldout::Repositories;
     let repo_glyph = if repo.is_some_and(|r| r.is_private) {
@@ -140,7 +152,7 @@ pub fn view(s: &AppState, t: &GitTheme, titlebar_inset: f32) -> El {
     ))
     .child(chevron(t, repo_active));
 
-    let worktree_button = (s.worktrees.len() > 1).then(|| {
+    let worktree_button = shows_worktrees(s).then(|| {
         let active = s.foldout == Foldout::Worktrees;
         toolbar_button(t, "toolbar-worktree", WORKTREE_BUTTON_W, active)
             .on_press(|s: &mut AppState| s.toggle_foldout(Foldout::Worktrees))
@@ -189,23 +201,11 @@ pub fn view(s: &AppState, t: &GitTheme, titlebar_inset: f32) -> El {
         .min_w(0.0)
         .fill(t.toolbar_bg)
         .border_sides([0.0, 0.0, 1.0, 0.0], t.toolbar_border)
-        .child(
-            el().key("toolbar-titlebar-inset")
-                .h_full()
-                .w(titlebar_inset)
-                .fill(if repo_active {
-                    t.toolbar_active_bg
-                } else {
-                    t.toolbar_bg
-                })
-                .window_drag(),
-        )
         .child(repo_button);
     if let Some(worktree_button) = worktree_button {
         bar = bar.child(worktree_button);
     }
-    bar = bar
-        .child(branch_button)
+    bar.child(branch_button)
         .child(sync_button(s, t))
         .child(sync_arrow(t))
         .child(
@@ -216,11 +216,8 @@ pub fn view(s: &AppState, t: &GitTheme, titlebar_inset: f32) -> El {
                 .min_w(0.0)
                 .window_drag(),
         )
-        .child(right_actions(t));
-    match window_controls(t) {
-        Some(controls) => bar.child(controls),
-        None => bar.pr(8.0),
-    }
+        .child(right_actions(t))
+        .pr(8.0)
 }
 
 fn sync_button(s: &AppState, t: &GitTheme) -> El {
@@ -491,104 +488,6 @@ fn ahead_behind_badge(t: &GitTheme, ahead: u32, behind: u32) -> El {
     badge
 }
 
-#[cfg(target_os = "windows")]
-fn window_controls(t: &GitTheme) -> Option<El> {
-    Some(caption_buttons(t, CaptionStyle::Windows))
-}
-
-#[cfg(all(not(target_os = "macos"), not(target_os = "windows")))]
-fn window_controls(t: &GitTheme) -> Option<El> {
-    Some(caption_buttons(t, CaptionStyle::Gnome))
-}
-
-/// macOS keeps its native traffic lights in the titlebar inset at the leading edge.
-#[cfg(target_os = "macos")]
-fn window_controls(_t: &GitTheme) -> Option<El> {
-    None
-}
-
-#[allow(dead_code)]
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum CaptionStyle {
-    /// Softened Windows caption buttons: rounded rects with quiet pill hovers, red on close.
-    Windows,
-    /// GNOME / libadwaita header controls: small circular buttons.
-    Gnome,
-}
-
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-#[derive(Clone, Copy)]
-enum Caption {
-    Minimize,
-    Maximize,
-    Close,
-}
-
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-fn caption_buttons(t: &GitTheme, style: CaptionStyle) -> El {
-    let (gap, pad) = match style {
-        CaptionStyle::Windows => (2.0, 6.0),
-        CaptionStyle::Gnome => (10.0, 12.0),
-    };
-    row()
-        .key("toolbar-window-controls")
-        .h_full()
-        .pl(pad)
-        .pr(pad)
-        .gap(gap)
-        .center_y()
-        .border_sides([0.0, 0.0, 0.0, 1.0], t.toolbar_border)
-        .ml(6.0)
-        .child(caption_button(t, style, Caption::Minimize))
-        .child(caption_button(t, style, Caption::Maximize))
-        .child(caption_button(t, style, Caption::Close))
-}
-
-#[cfg_attr(target_os = "macos", allow(dead_code))]
-fn caption_button(t: &GitTheme, style: CaptionStyle, which: Caption) -> El {
-    let ink = t.toolbar_secondary;
-    let glyph = match which {
-        Caption::Minimize => el().w(10.0).h(1.0).fill(ink).group_color(t.toolbar_text),
-        Caption::Maximize => el()
-            .size(9.0, 9.0)
-            .radius(2.0)
-            .border(1.0, ink)
-            .group_color(t.toolbar_text),
-        Caption::Close => icon(&icons::X, 14.0).color(ink).group_color(match style {
-            CaptionStyle::Windows => Color::WHITE,
-            CaptionStyle::Gnome => t.toolbar_text,
-        }),
-    };
-    let (key, label) = match which {
-        Caption::Minimize => ("window-minimize", "Minimize"),
-        Caption::Maximize => ("window-maximize", "Maximize"),
-        Caption::Close => ("window-close", "Close"),
-    };
-    let hover = match (style, which) {
-        (CaptionStyle::Windows, Caption::Close) => t.window_close_hover,
-        (CaptionStyle::Windows, _) => t.toolbar_hover_bg,
-        (CaptionStyle::Gnome, _) => t.toolbar_badge_bg.mix(t.toolbar_text, 0.12),
-    };
-    let base = match style {
-        CaptionStyle::Windows => row().size(36.0, 28.0).radius(RADIUS),
-        CaptionStyle::Gnome => row().size(24.0, 24.0).radius(12.0).fill(t.toolbar_badge_bg),
-    };
-    base.key(key)
-        .label(label)
-        .center()
-        .cursor(Cursor::Pointer)
-        .hover_group()
-        .hover_fill(hover)
-        .hover_motion(HOVER_IN, HOVER_OUT)
-        .press_scale(0.94)
-        .on_press_tx(move |_s: &mut AppState, tx: &mut Tx| match which {
-            Caption::Minimize => tx.minimize(),
-            Caption::Maximize => tx.toggle_maximized(),
-            Caption::Close => tx.close_window(),
-        })
-        .child(glyph)
-}
-
 fn active_worktree_name(s: &AppState) -> &str {
     s.active_worktree_path
         .as_ref()
@@ -604,11 +503,39 @@ fn last_fetched(s: &AppState) -> Option<String> {
     Some(format!("Last fetched {}", format_timestamp(epoch, false)))
 }
 
+/// Opens GitHub Desktop's Publish Repository dialog for the selected repository: fresh fields,
+/// the name seeded with the repository's folder name, and private by default.
+pub fn open_publish_repository(s: &mut AppState) {
+    let name = s.selected_repo().map(|r| r.name.clone()).unwrap_or_default();
+    s.clear_modal_fields();
+    s.modal_field_1.replace_text(name);
+    s.foldout = Foldout::None;
+    s.context_menu = None;
+    s.dialog = Dialog::PublishRepository { private: true };
+}
+
+/// Repository › Push (⌘P): publishes a repository without a remote, sets the upstream of a
+/// branch without one, and pushes otherwise.
+pub fn push_or_publish(s: &mut AppState) {
+    if s.selected_repo().is_some_and(|r| r.remote_url.is_none()) {
+        open_publish_repository(s);
+        return;
+    }
+    if let Some(repo_path) = s.active_repo_path() {
+        let branch = s.current_branch_name().to_string();
+        let set_upstream = s.status.upstream.is_none();
+        s.send_bg(BgCommand::Push {
+            repo_path,
+            branch,
+            set_upstream,
+            force_with_lease: false,
+        });
+    }
+}
+
 fn perform(s: &mut AppState, action: SyncAction) {
     match action {
-        SyncAction::PublishRepository => {
-            s.dialog = Dialog::PublishRepository { private: false };
-        }
+        SyncAction::PublishRepository => open_publish_repository(s),
         SyncAction::PublishBranch | SyncAction::Push => {
             if let Some(repo_path) = s.active_repo_path() {
                 let branch = s.current_branch_name().to_string();
@@ -644,6 +571,12 @@ fn repository_menu(s: &AppState, x: f32, y: f32) -> Option<ContextMenuState> {
             true,
             false,
             ContextMenuAction::RenameRepoAlias(id.clone()),
+        ),
+        menu_item(
+            "Repository Settings…",
+            !missing,
+            false,
+            ContextMenuAction::OpenRepositorySettings(id.clone()),
         ),
         menu_item(
             "New Worktree…",

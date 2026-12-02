@@ -37,7 +37,23 @@ pub fn read_working_tree_diff(
         return read_untracked_diff(repo_path, file, hide_whitespace, context_lines, force_large);
     }
 
-    let raw_patch = read_working_tree_patch(repo_path, &file.path, hide_whitespace, context_lines)?;
+    let raw_patch = match (file.status, file.old_path.as_deref()) {
+        // A renamed file needs both names in the pathspec to produce its rename diff.
+        (FileStatusKind::Renamed, Some(old_path)) => read_working_tree_patch(
+            repo_path,
+            &[old_path, file.path.as_str()],
+            true,
+            hide_whitespace,
+            context_lines,
+        )?,
+        _ => read_working_tree_patch(
+            repo_path,
+            &[file.path.as_str()],
+            false,
+            hide_whitespace,
+            context_lines,
+        )?,
+    };
     Ok(build_text_diff(file, raw_patch, force_large))
 }
 
@@ -308,12 +324,20 @@ pub fn build_partial_patch(
     let old_name = diff.old_path.as_deref().unwrap_or(&diff.path);
     let new_name = &diff.path;
 
-    let mut patch = format!("diff --git a/{old_name} b/{new_name}\n");
+    // A staged rename is prepared under its new name, so a forward patch has to
+    // target the new path on both sides.
+    let from_name = if !invert && diff.status == FileStatusKind::Renamed {
+        new_name
+    } else {
+        old_name
+    };
+
+    let mut patch = format!("diff --git a/{from_name} b/{new_name}\n");
     if !invert && matches!(diff.status, FileStatusKind::New | FileStatusKind::Untracked) {
         patch.push_str("new file mode 100644\n");
         patch.push_str("--- /dev/null\n");
     } else {
-        patch.push_str(&format!("--- a/{old_name}\n"));
+        patch.push_str(&format!("--- a/{from_name}\n"));
     }
     patch.push_str(&format!("+++ b/{new_name}\n"));
 
@@ -323,7 +347,9 @@ pub fn build_partial_patch(
     let mut wrote_hunk = false;
 
     for hunk in hunks {
-        let mut body = String::new();
+        // Collected first so a trailing-newline marker can be placed after the last
+        // emitted line of each side, never in the middle of the hunk body.
+        let mut body_lines: Vec<PatchLine> = Vec::new();
         let mut old_count = 0u32;
         let mut new_count = 0u32;
         let mut has_change = false;
@@ -364,12 +390,13 @@ pub fn build_partial_patch(
             if prefix == '+' || prefix == '-' {
                 has_change = true;
             }
-            body.push(prefix);
-            body.push_str(&line.text);
-            body.push('\n');
-            if line.no_newline {
-                body.push_str("\\ No newline at end of file\n");
-            }
+            body_lines.push(PatchLine {
+                prefix,
+                text: &line.text,
+                on_old,
+                on_new,
+                no_newline: line.no_newline,
+            });
             if on_old {
                 old_count += 1;
             }
@@ -398,7 +425,19 @@ pub fn build_partial_patch(
         patch.push_str(&format!(
             "@@ -{preimage_start},{old_count} +{postimage_start},{new_count} @@\n"
         ));
-        patch.push_str(&body);
+        let last_old = body_lines.iter().rposition(|line| line.on_old);
+        let last_new = body_lines.iter().rposition(|line| line.on_new);
+        for (index, line) in body_lines.iter().enumerate() {
+            patch.push(line.prefix);
+            patch.push_str(line.text);
+            patch.push('\n');
+            if line.no_newline
+                && (!line.on_old || last_old == Some(index))
+                && (!line.on_new || last_new == Some(index))
+            {
+                patch.push_str("\\ No newline at end of file\n");
+            }
+        }
 
         line_offset += new_count as i64 - old_count as i64;
         wrote_hunk = true;
@@ -484,11 +523,19 @@ fn read_untracked_diff(
 
 fn read_working_tree_patch(
     repo_path: &Path,
-    path: &str,
+    paths: &[&str],
+    detect_renames: bool,
     hide_whitespace: bool,
     context_lines: u32,
 ) -> Result<Vec<u8>> {
-    let args = working_tree_diff_args(path, Some("HEAD"), false, hide_whitespace, context_lines);
+    let args = working_tree_diff_args(
+        paths,
+        Some("HEAD"),
+        false,
+        detect_renames,
+        hide_whitespace,
+        context_lines,
+    );
     match run_git(repo_path, &args_refs(&args), DEFAULT_TIMEOUT) {
         Ok(output) => Ok(output.stdout),
         Err(err) => {
@@ -498,15 +545,27 @@ fn read_working_tree_patch(
             }
 
             // Unborn HEAD: fall back to the staged diff, then the unstaged one.
-            let cached_args =
-                working_tree_diff_args(path, None, true, hide_whitespace, context_lines);
+            let cached_args = working_tree_diff_args(
+                paths,
+                None,
+                true,
+                detect_renames,
+                hide_whitespace,
+                context_lines,
+            );
             let cached = run_git(repo_path, &args_refs(&cached_args), DEFAULT_TIMEOUT)?;
             if !cached.stdout.is_empty() {
                 return Ok(cached.stdout);
             }
 
-            let unstaged_args =
-                working_tree_diff_args(path, None, false, hide_whitespace, context_lines);
+            let unstaged_args = working_tree_diff_args(
+                paths,
+                None,
+                false,
+                detect_renames,
+                hide_whitespace,
+                context_lines,
+            );
             let unstaged = run_git(repo_path, &args_refs(&unstaged_args), DEFAULT_TIMEOUT)?;
             Ok(unstaged.stdout)
         }
@@ -523,19 +582,14 @@ fn read_commit_patch(
     // History lists commits newest first, so the range starts at the oldest parent.
     let newest = &commit_shas[0];
     let oldest = &commit_shas[commit_shas.len() - 1];
+    let paths = commit_diff_paths(file);
 
     if commit_shas.len() == 1 {
-        return read_single_commit_patch(
-            repo_path,
-            newest,
-            &file.path,
-            hide_whitespace,
-            context_lines,
-        );
+        return read_single_commit_patch(repo_path, newest, &paths, hide_whitespace, context_lines);
     }
 
     let range = format!("{oldest}^..{newest}");
-    let args = commit_diff_args(&range, &file.path, hide_whitespace, context_lines);
+    let args = commit_diff_args(&range, &paths, hide_whitespace, context_lines);
     match run_git(repo_path, &args_refs(&args), DEFAULT_TIMEOUT) {
         Ok(output) => Ok(output.stdout),
         Err(err) => {
@@ -548,40 +602,55 @@ fn read_commit_patch(
 
             let empty_tree = empty_tree_oid(repo_path)?;
             let range = format!("{empty_tree}..{newest}");
-            let args = commit_diff_args(&range, &file.path, hide_whitespace, context_lines);
+            let args = commit_diff_args(&range, &paths, hide_whitespace, context_lines);
             let output = run_git(repo_path, &args_refs(&args), DEFAULT_TIMEOUT)?;
             Ok(output.stdout)
         }
     }
 }
 
+/// A renamed or copied file lives under both names, so git needs both pathspecs
+/// to produce its diff.
+fn commit_diff_paths(file: &FileChange) -> Vec<&str> {
+    match (file.status, file.old_path.as_deref()) {
+        (FileStatusKind::Renamed | FileStatusKind::Copied, Some(old_path)) => {
+            vec![old_path, file.path.as_str()]
+        }
+        _ => vec![file.path.as_str()],
+    }
+}
+
 fn read_single_commit_patch(
     repo_path: &Path,
     sha: &str,
-    path: &str,
+    paths: &[&str],
     hide_whitespace: bool,
     context_lines: u32,
 ) -> Result<Vec<u8>> {
+    // -m --first-parent makes a merge commit diff against its first parent.
     let mut args = vec![
         "show".to_string(),
         "--format=".to_string(),
         format!("--unified={context_lines}"),
+        "-m".to_string(),
+        "--first-parent".to_string(),
     ];
     if hide_whitespace {
         args.push("-w".to_string());
     }
     args.push(sha.to_string());
     args.push("--".to_string());
-    args.push(path.to_string());
+    args.extend(paths.iter().map(|path| (*path).to_string()));
 
     let output = run_git(repo_path, &args_refs(&args), DEFAULT_TIMEOUT)?;
     Ok(output.stdout)
 }
 
 fn working_tree_diff_args(
-    path: &str,
+    paths: &[&str],
     rev: Option<&str>,
     cached: bool,
+    detect_renames: bool,
     hide_whitespace: bool,
     context_lines: u32,
 ) -> Vec<String> {
@@ -596,14 +665,17 @@ fn working_tree_diff_args(
     if hide_whitespace {
         args.push("-w".to_string());
     }
+    if detect_renames {
+        args.push("-M".to_string());
+    }
     args.push("--".to_string());
-    args.push(path.to_string());
+    args.extend(paths.iter().map(|path| (*path).to_string()));
     args
 }
 
 fn commit_diff_args(
     rev: &str,
-    path: &str,
+    paths: &[&str],
     hide_whitespace: bool,
     context_lines: u32,
 ) -> Vec<String> {
@@ -616,7 +688,7 @@ fn commit_diff_args(
         args.push("-w".to_string());
     }
     args.push("--".to_string());
-    args.push(path.to_string());
+    args.extend(paths.iter().map(|path| (*path).to_string()));
     args
 }
 
@@ -756,7 +828,13 @@ fn read_commit_image_diff(
 }
 
 fn read_working_tree_submodule_diff(repo_path: &Path, file: &FileChange) -> Result<FileDiffData> {
-    let raw_patch = read_working_tree_patch(repo_path, &file.path, false, DEFAULT_CONTEXT_LINES)?;
+    let raw_patch = read_working_tree_patch(
+        repo_path,
+        &[file.path.as_str()],
+        false,
+        false,
+        DEFAULT_CONTEXT_LINES,
+    )?;
     let patch = String::from_utf8_lossy(&raw_patch).into_owned();
     let (mut old_oid, mut new_oid) = parse_subproject_oids(&patch);
 
@@ -918,6 +996,15 @@ fn mark_no_newline(hunk: &mut DiffHunk, old_missing: &mut bool, new_missing: &mu
         }
         DiffLineKind::HunkHeader => {}
     }
+}
+
+/// One body line of a generated partial patch.
+struct PatchLine<'a> {
+    prefix: char,
+    text: &'a str,
+    on_old: bool,
+    on_new: bool,
+    no_newline: bool,
 }
 
 struct ParsedHunkHeader {
