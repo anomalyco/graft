@@ -1,4 +1,4 @@
-//! Core Git, GitHub, and persistence engine for git-rune.
+//! Core Git, GitHub, and persistence engine for graft.
 
 pub mod branch_ops;
 pub mod commit_ops;

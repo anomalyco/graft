@@ -1,4 +1,4 @@
-//! Crisp 16x16 GitHub Octicon SVG icons for git-rune.
+//! Crisp 16x16 GitHub Octicon SVG icons for graft.
 
 use rune::Icon;
 

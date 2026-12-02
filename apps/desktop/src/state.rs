@@ -1466,19 +1466,19 @@ impl AppState {
             token: String::new(),
             is_enterprise: false,
         }];
-        let repo_id = RepoId("anomalyco/github-runetop".into());
+        let repo_id = RepoId("anomalyco/graft".into());
         self.store.repositories = vec![
             Repository {
                 id: repo_id.clone(),
-                path: PathBuf::from("/workspace/github-runetop"),
-                name: "github-runetop".into(),
+                path: PathBuf::from("/workspace/graft"),
+                name: "graft".into(),
                 alias: None,
                 host: RepoHost::GitHub {
                     owner: "anomalyco".into(),
-                    name: "github-runetop".into(),
+                    name: "graft".into(),
                     enterprise_host: None,
                 },
-                remote_url: Some("https://github.com/anomalyco/github-runetop.git".into()),
+                remote_url: Some("https://github.com/anomalyco/graft.git".into()),
                 is_private: false,
                 is_fork: false,
                 parent_full_name: None,
@@ -1551,7 +1551,7 @@ impl AppState {
             is_unborn: false,
             upstream: Some("origin/feat/virtual-diff-gutter".into()),
             ahead_behind: AheadBehind { ahead: 2, behind: 0 },
-            repo_path: PathBuf::from("/workspace/github-runetop"),
+            repo_path: PathBuf::from("/workspace/graft"),
             operation: RepoOperationState::None,
             has_stash_for_branch: true,
             stashes: vec![StashEntry {
@@ -1639,8 +1639,8 @@ impl AppState {
 
         self.worktrees = vec![
             WorktreeInfo {
-                path: PathBuf::from("/workspace/github-runetop"),
-                name: "github-runetop".into(),
+                path: PathBuf::from("/workspace/graft"),
+                name: "graft".into(),
                 branch: Some("feat/virtual-diff-gutter".into()),
                 head_sha: "8f3a12c".into(),
                 is_main: true,
@@ -1652,8 +1652,8 @@ impl AppState {
                 missing: false,
             },
             WorktreeInfo {
-                path: PathBuf::from("/workspace/github-runetop-hotfix"),
-                name: "github-runetop-hotfix".into(),
+                path: PathBuf::from("/workspace/graft-hotfix"),
+                name: "graft-hotfix".into(),
                 branch: Some("fix/windows-crlf".into()),
                 head_sha: "4c901de".into(),
                 is_main: false,
@@ -1728,7 +1728,7 @@ impl AppState {
                 head_repo_clone_url: None,
                 base_ref: "main".into(),
                 draft: false,
-                html_url: "https://github.com/anomalyco/github-runetop/pull/42".into(),
+                html_url: "https://github.com/anomalyco/graft/pull/42".into(),
                 updated_at: "10 minutes ago".into(),
                 ci_status: Some(CheckStatus::Success),
                 checks: vec![
@@ -1764,7 +1764,7 @@ impl AppState {
                 head_repo_clone_url: None,
                 base_ref: "main".into(),
                 draft: true,
-                html_url: "https://github.com/anomalyco/github-runetop/pull/41".into(),
+                html_url: "https://github.com/anomalyco/graft/pull/41".into(),
                 updated_at: "2 hours ago".into(),
                 ci_status: Some(CheckStatus::Pending),
                 checks: Vec::new(),

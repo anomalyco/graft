@@ -190,7 +190,7 @@ pub fn squash_commits(
     let sequence_script = r#"#!/bin/sh
 set -e
 todo="$1"
-tmp="$todo.git-rune"
+tmp="$todo.graft"
 awk -v involved='__INVOLVED__' '
 BEGIN {
     n = split(involved, list, " ");
@@ -277,7 +277,7 @@ pub fn reorder_commits(
     let sequence_script = r#"#!/bin/sh
 set -e
 todo="$1"
-tmp="$todo.git-rune"
+tmp="$todo.graft"
 awk -v moved='__MOVED__' -v before='__BEFORE__' '
 BEGIN {
     n = split(moved, list, " ");
@@ -469,7 +469,7 @@ pub fn stash_all_changes(repo_path: &Path, branch_name: &str) -> Result<()> {
         return Ok(());
     }
 
-    let message = format!("!!GitRune<{branch_name}>");
+    let message = format!("!!Graft<{branch_name}>");
     git_exec::run_git(
         repo_path,
         &["stash", "push", "-u", "-m", &message],
@@ -992,7 +992,8 @@ fn parse_stash_subject(subject: &str) -> (String, String) {
 fn stash_marker_branch(subject: &str) -> Option<&str> {
     let branch = subject
         .trim()
-        .strip_prefix("!!GitRune<")?
+        .strip_prefix("!!Graft<")
+        .or_else(|| subject.strip_prefix("!!GitRune<"))?
         .strip_suffix('>')?;
     (!branch.is_empty()).then_some(branch)
 }
@@ -1048,7 +1049,7 @@ fn unique_temp_path(name: &str) -> PathBuf {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |elapsed| elapsed.as_nanos());
-    std::env::temp_dir().join(format!("git-rune-{}-{nanos}-{name}", std::process::id()))
+    std::env::temp_dir().join(format!("graft-{}-{nanos}-{name}", std::process::id()))
 }
 
 /// Path as Git's POSIX shell sees it: Git for Windows runs `GIT_SEQUENCE_EDITOR` and

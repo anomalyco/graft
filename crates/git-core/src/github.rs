@@ -382,7 +382,7 @@ fn with_headers<B>(request: ureq::RequestBuilder<B>, token: &str) -> ureq::Reque
     request
         .header("Authorization", format!("Bearer {token}"))
         .header("Accept", "application/vnd.github+json")
-        .header("User-Agent", "git-rune/0.1")
+        .header("User-Agent", "graft/0.1")
         .header("X-GitHub-Api-Version", "2022-11-28")
 }
 

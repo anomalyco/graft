@@ -1,4 +1,4 @@
-# GitHub Runetop
+# Graft
 
 A native, GPU-rendered recreation of GitHub Desktop built in Rust with [Rune](https://github.com/anomalyco/rune) for macOS, Windows, and Linux.
 
@@ -21,19 +21,19 @@ Mirrors GitHub Desktop's 1:1 layout and workflow (50px toolbar, Changes/History 
 ## Building
 
 ```sh
-cargo run --release -p github-runetop
+cargo run --release -p graft
 ```
 
 Open a specific repository directly:
 
 ```sh
-cargo run --release -p github-runetop -- /path/to/repo
+cargo run --release -p graft -- /path/to/repo
 ```
 
 Render headless verification snapshots:
 
 ```sh
-cargo run -p github-runetop -- --scene changes-dark --size 1280x820 --scale 2 --settle --snap out.png
+cargo run -p graft -- --scene changes-dark --size 1280x820 --scale 2 --settle --snap out.png
 ```
 
 ## License

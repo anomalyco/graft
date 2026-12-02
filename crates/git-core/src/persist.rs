@@ -6,11 +6,11 @@ use std::process::Command;
 
 use crate::model::{ExternalEditor, ExternalShell, PersistedStore, Result};
 
-/// Return the application data directory (e.g. `~/Library/Application Support/git-rune`).
+/// Return the application data directory (e.g. `~/Library/Application Support/graft`).
 pub fn app_data_dir() -> PathBuf {
     dirs::data_local_dir()
         .unwrap_or_else(|| PathBuf::from("."))
-        .join("git-rune")
+        .join("graft")
 }
 
 /// Load persisted store from disk (returning default on first launch).

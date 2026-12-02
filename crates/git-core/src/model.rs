@@ -1,4 +1,4 @@
-//! Core domain types for git-rune.
+//! Core domain types for graft.
 //! This file is the shared contract for git-core and the Rune desktop UI.
 
 use std::collections::{BTreeMap, BTreeSet};
