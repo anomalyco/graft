@@ -1,5 +1,7 @@
 # Graft
 
+This was an experiment to see if an Agent Swarm (DeepSeek v4.1) could rebuild Github Desktop but using Rune. This was done in a single night and is not polished at all
+
 A native, GPU-rendered recreation of GitHub Desktop built in Rust with [Rune](https://github.com/anomalyco/rune) for macOS, Windows, and Linux.
 
 Mirrors GitHub Desktop's 1:1 layout and workflow (50px toolbar, Changes/History sidebar, interactive partial-staging diff gutter, slide-down foldouts, 3-column History pane, worktrees, pull requests, and conflict resolution) using the Rune design system (`Inter` + `IBM Plex Mono`, flat hairlines, and critically-damped springs).
